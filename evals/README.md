@@ -223,3 +223,64 @@ tokens but show zero cost.
 - **Unexpected low scores from missing end state** — increase
   `--max-steps` or `--max-images` if the decisive screenshot/action is
   being filtered out.
+
+## mypcbench_eval.py
+
+MyPCBench rubric evaluator. MyPCBench's grader is the same full-trajectory,
+per-rubric multimodal judge as Odysseys (it was ported from it), so this script
+reuses `odysseys_eval.py`'s judging core and changes only the rubric source and
+the aggregation. Rubrics come from MyPCBench's `grading.rubrics` (per-rubric
+`weight`s that sum to 1.0), and scoring is **weighted**, reproducing MyPCBench's
+two headline metrics:
+
+- **Perfect %** (`perfect_rate`) — fraction of tasks where every rubric passed
+- **Rubric %** (`avg_score`) — weighted mean rubric score over all tasks
+  (judge-errored tasks count as 0)
+
+Because the judge model, prompt, and metrics match
+`MyPCBench/agent-harness/judge_results.py`, a MACU run and a non-MACU
+(single-agent) MyPCBench run are directly comparable.
+
+### What it reads
+
+- `--runs-dir` — a single MACU task run dir, or a parent dir of `<task_id>/`
+  run dirs (each with `final_traj/traj.jsonl` or `traj.jsonl`, plus screenshots).
+  Completion is gated on `final_results.json` or a numeric `result.txt`
+  (override with `--include-incomplete`).
+- `--task-source-json` *(required)* — the converted MyPCBench task file from
+  `scripts/convert_mypcbench_tasks.py` (carries `grading.rubrics`).
+
+### What it writes
+
+- `<runs-dir>/mypcbench_scores.json` by default (or `--output`): `summary`
+  (the metrics above + token/cost totals), `rows` (per-task `score`/`perfect`/
+  `status`), and `tasks` (full per-rubric judge detail).
+
+### Basic usage
+
+```bash
+set -a && source .env && set +a    # GEMINI_API_KEY for the paper judge config
+.venv/bin/python evals/mypcbench_eval.py \
+    --runs-dir runs/mypcbench_macu \
+    --task-source-json data/mypcbench/mypcbench_tasks.json \
+    --model gemini-3.1-flash-lite-preview \
+    --num-workers 8 \
+    --max-concurrent-rubrics 4
+```
+
+### Comparing MACU vs. single-agent MyPCBench
+
+Run the same model both ways and judge both with this script (or with
+MyPCBench's own `judge_results.py` — the metrics line up):
+
+```bash
+# MACU multi-agent (this repo)
+python evals/mypcbench_eval.py --runs-dir runs/mypcbench_macu_qwen \
+    --task-source-json data/mypcbench/mypcbench_tasks.json
+# Single-agent baseline (MyPCBench repo), then compare the two scores.json
+python ../MyPCBench/agent-harness/judge_results.py --result_dir ../MyPCBench/results/qwen
+```
+
+Requirements and key flags match `odysseys_eval.py` (same judge backend selection
+via `--model`, `--gemini-api-key` / `--api-key`, `--max-images`, `--max-steps`,
+`--num-workers`, `--max-concurrent-rubrics`).

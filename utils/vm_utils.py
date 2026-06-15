@@ -536,9 +536,16 @@ def _apptainer_resolve_base_image() -> str:
     global _APPTAINER_BASE_IMAGE
     if _APPTAINER_BASE_IMAGE is not None:
         return _APPTAINER_BASE_IMAGE
-    base = os.path.join(_APPTAINER_VMS_DIR, "Ubuntu.qcow2")
+    # An explicit override lets MACU clone overlays from a non-OSWorld qcow2
+    # (e.g. the MyPCBench image) without renaming files into the vms dir. Falls
+    # back to the OSWorld convention (<vms_dir>/Ubuntu.qcow2) when unset.
+    override = os.environ.get("MACU_APPTAINER_BASE_IMAGE")
+    base = override if override else os.path.join(_APPTAINER_VMS_DIR, "Ubuntu.qcow2")
     if not os.path.exists(base):
-        raise FileNotFoundError(f"Apptainer base image not found: {base}")
+        raise FileNotFoundError(
+            f"Apptainer base image not found: {base}"
+            + ("" if override else " (set MACU_APPTAINER_BASE_IMAGE to override)")
+        )
     _APPTAINER_BASE_IMAGE = os.path.abspath(base)
     return _APPTAINER_BASE_IMAGE
 

@@ -39,6 +39,7 @@ Example (OpenAI):
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
 import json
 import logging
@@ -640,8 +641,174 @@ def _reload_chrome_url(env, url, timeout=60):
         logger.info("Reloaded Chrome to: %s", url)
 
 
+# ---------------------------------------------------------------------------
+# MyPCBench: post-boot environment prep (gated on MACU_MYPCBENCH)
+# ---------------------------------------------------------------------------
+#
+# MyPCBench's VM image is OSWorld-compatible, so MACU drives it with the normal
+# DesktopEnv/controller. What the stock OSWorld boot does NOT do is MyPCBench's
+# per-boot readiness work: pin DNS, inject the chat-app LLM key, and lazily seed
+# each app's per-VM SQLite DB. We port those steps here and run them inside the
+# guest (one bash round-trip via the controller) after every reset, so a freshly
+# cloned CoW overlay shows seeded persona data before the agent acts. Faithful
+# port of MyPCBench agent-harness/env.py (_inject_llm_key / _prewarm_lazy_dbs /
+# _configure_dns).
+
+# (app, port, api_path, db_file) -- bootstrap endpoints that seed each app DB.
+_MYPCBENCH_LAZY_DBS = [
+    ("vaultbank", 3001, "/api/accounts", "vaultbank.sqlite"),
+    ("batbucks", 3002, "/api/portfolio", "batbucks.sqlite"),
+    ("oddsmarket", 3003, "/api/markets", "oddsmarket.sqlite"),
+    ("buzzchat", 3004, "/api/conversations", "buzzchat.sqlite"),
+    ("workbuzz", 3005, "/api/channels", "workbuzz.sqlite"),
+    ("etaxi", 3006, "/api/rides", "etaxi.sqlite"),
+    ("hangrydash", 3007, "/api/orders", "hangrydash.sqlite"),
+    ("tablefind", 3008, "/api/reservations", "tablefind.sqlite"),
+    ("kwik-e-mart", 3009, "/api/orders", "kwik-e-mart.sqlite"),
+    ("hoolishop", 3010, "/api/orders", "hoolishop.sqlite"),
+    ("dinoco-airlines", 3011, "/api/flights", "dinoco-airlines.sqlite"),
+    ("cheskepdia", 3012, "/api/bookings", "cheskepdia.sqlite"),
+    ("sprintboard", 3013, "/api/projects", "sprintboard.sqlite"),
+    ("lockedin", 3014, "/api/posts", "lockedin.sqlite"),
+    ("speedtax", 3015, "/api/returns", "speedtax.sqlite"),
+    ("mail", 3016, "/api/emails", "mail.sqlite"),
+    ("hoolicalendar", 3017, "/api/events?start=2026-01-01&end=2026-12-31", "hoolicalendar.sqlite"),
+]
+# Per-app "is it seeded?" assertion ({email} filled at runtime). Apps without a
+# user-scoped table use a table-wide existence check.
+_MYPCBENCH_DB_ASSERTIONS = {
+    "vaultbank.sqlite": "SELECT 1 FROM accounts WHERE user_email='{email}' LIMIT 1",
+    "batbucks.sqlite": "SELECT 1 FROM holdings WHERE user_email='{email}' LIMIT 1",
+    "oddsmarket.sqlite": "SELECT 1 FROM positions WHERE user_email='{email}' LIMIT 1",
+    "buzzchat.sqlite": "SELECT 1 FROM contacts WHERE user_email='{email}' LIMIT 1",
+    "workbuzz.sqlite": "SELECT 1 FROM channels LIMIT 1",
+    "etaxi.sqlite": "SELECT 1 FROM rides WHERE user_email='{email}' LIMIT 1",
+    "hangrydash.sqlite": "SELECT 1 FROM orders WHERE user_email='{email}' AND placed_at IS NOT NULL LIMIT 1",
+    "tablefind.sqlite": "SELECT 1 FROM reservations WHERE user_email='{email}' LIMIT 1",
+    "kwik-e-mart.sqlite": "SELECT 1 FROM orders WHERE user_email='{email}' LIMIT 1",
+    "hoolishop.sqlite": "SELECT 1 FROM orders WHERE user_email='{email}' LIMIT 1",
+    "dinoco-airlines.sqlite": "SELECT 1 FROM flights WHERE user_email='{email}' LIMIT 1",
+    "cheskepdia.sqlite": "SELECT 1 FROM bookings WHERE user_email='{email}' LIMIT 1",
+    "sprintboard.sqlite": "SELECT 1 FROM projects LIMIT 1",
+    "lockedin.sqlite": "SELECT 1 FROM posts LIMIT 1",
+    "speedtax.sqlite": "SELECT 1 FROM tax_returns WHERE user_email='{email}' LIMIT 1",
+    "mail.sqlite": "SELECT 1 FROM emails LIMIT 1",
+    "hoolicalendar.sqlite": "SELECT 1 FROM events WHERE user_email='{email}' LIMIT 1",
+}
+# v0.1 image persona (Michael Scott). Override for future personas.
+_MYPCBENCH_DEFAULT_EMAIL = "michael.scott@dundermifflin.com"
+
+
+def _mypcbench_enabled() -> bool:
+    """True when the run targets MyPCBench (export ``MACU_MYPCBENCH=1``)."""
+    return str(os.environ.get("MACU_MYPCBENCH", "")).strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+    )
+
+
+def _mypcbench_prep_script(email: str, api_key: str) -> str:
+    """Build the single bash script that prepares a freshly reset MyPCBench VM."""
+    lines = [
+        "set +e",
+        f"EMAIL='{email}'",
+        f"KEY='{api_key}'",
+        # 1. DNS pin (long runs otherwise hit intermittent DNS failures).
+        "printf 'nameserver 8.8.8.8\\nnameserver 1.1.1.1\\n' | sudo tee /etc/resolv.conf >/dev/null 2>&1 || true",
+        "sudo chattr +i /etc/resolv.conf 2>/dev/null || true",
+        # 2. Inject the chat-app LLM key so NPC personas auto-reply, and expose it
+        #    to the in-VM grader via /etc/mypcbench-env.
+        'if [ -n "$KEY" ]; then',
+        '  ( grep -q OPENAI_API_KEY /etc/mypcbench-env 2>/dev/null '
+        '&& sudo sed -i "s|^OPENAI_API_KEY=.*|OPENAI_API_KEY=$KEY|" /etc/mypcbench-env '
+        '|| echo "OPENAI_API_KEY=$KEY" | sudo tee -a /etc/mypcbench-env >/dev/null ) 2>/dev/null || true',
+        "  for svc in mypcbench-buzzchat mypcbench-workbuzz; do",
+        "    F=/etc/systemd/system/${svc}.service",
+        '    [ -f "$F" ] || continue',
+        '    sudo sed -i "/OPENAI_API_KEY/d" "$F" 2>/dev/null || true',
+        '    sudo sed -i "/^ExecStart/i Environment=OPENAI_API_KEY=$KEY" "$F" 2>/dev/null || true',
+        "  done",
+        "  sudo systemctl daemon-reload 2>/dev/null || true",
+        "  sudo systemctl restart mypcbench-buzzchat mypcbench-workbuzz 2>/dev/null || true",
+        "fi",
+        # 3. Prewarm: hit each app's bootstrap endpoint (signed session cookie),
+        #    then assert its DB seeded; retry a few times for cold-start migrations.
+        "warm() {",  # $1=app $2=port $3=path $4=db $5=assertion
+        "  for attempt in 1 2 3; do",
+        "    python3 -c \"import hmac,hashlib,base64,json,urllib.request;"
+        "p=json.dumps({'email':'$EMAIL','app':'$1'});"
+        "s=hmac.new(b'mypcbench-session-2026',p.encode(),hashlib.sha256).hexdigest();"
+        "tok=base64.b64encode((p+'.'+s).encode()).decode();"
+        "r=urllib.request.Request('http://localhost:$2$3',headers={'Cookie':'session_$1='+tok});"
+        "urllib.request.urlopen(r,timeout=60).read()\" >/dev/null 2>&1",
+        '    if [ -z "$5" ]; then return 0; fi',
+        '    OUT=$(sqlite3 /data/$4 "$5;" 2>/dev/null)',
+        '    [ "$OUT" = "1" ] && return 0',
+        "    sleep $((2 + attempt * 2))",
+        "  done",
+        '  echo "MYPCBENCH_WARM_FAIL $1" >&2',
+        "}",
+    ]
+    for app, port, path, db in _MYPCBENCH_LAZY_DBS:
+        assertion = _MYPCBENCH_DB_ASSERTIONS.get(db, "").format(email=email)
+        lines.append(f"warm {app} {port} '{path}' {db} \"{assertion}\"")
+    # 4. Backfill seed fields left at default but referenced by grading; guarded
+    #    by fare_paid=0 so it never clobbers an agent mutation.
+    lines.append(
+        "sqlite3 /data/dinoco-airlines.sqlite "
+        "\"UPDATE flights SET fare_paid=512 WHERE flight_number='AA1482' AND fare_paid=0; "
+        "UPDATE flights SET fare_paid=387 WHERE flight_number='DL1358' AND fare_paid=0; "
+        "UPDATE flights SET fare_paid=289 WHERE flight_number='AS324' AND fare_paid=0;\" 2>/dev/null || true"
+    )
+    lines.append('echo "MYPCBENCH_PREP_DONE"')
+    return "\n".join(lines)
+
+
+def _mypcbench_prepare_env(env, args) -> None:
+    """Run MyPCBench's per-boot readiness prep inside the guest (best-effort).
+
+    Executed via the OSWorld controller's ``execute_python_command`` -- the one
+    general exec method it exposes -- by wrapping the prep script in a single
+    ``subprocess.run(..., shell=True)`` call. Never raises: a prep failure is
+    logged and the run proceeds (the agent may just see emptier app state).
+    """
+    email = (os.environ.get("MACU_MYPCBENCH_EMAIL") or _MYPCBENCH_DEFAULT_EMAIL).strip()
+    api_key = (os.environ.get("OPENAI_API_KEY") or "").strip().strip('"')
+    if not api_key:
+        logger.info("MyPCBench prep: no OPENAI_API_KEY set; NPC auto-replies disabled.")
+
+    script = _mypcbench_prep_script(email, api_key)
+    b64 = base64.b64encode(script.encode()).decode()
+    py = (
+        "import subprocess\n"
+        f"r = subprocess.run('echo {b64} | base64 -d | bash', shell=True,"
+        " capture_output=True, text=True, timeout=600)\n"
+        "print(r.stdout)\n"
+        "import sys as _s; _s.stderr.write(r.stderr or '')\n"
+    )
+    logger.info("MyPCBench prep: seeding app DBs + injecting LLM key (persona=%s)...", email)
+    try:
+        result = env.controller.execute_python_command(py)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("MyPCBench prep failed (non-fatal): %s", exc)
+        return
+    output = result.get("output", "") if isinstance(result, dict) else str(result or "")
+    if "MYPCBENCH_PREP_DONE" in output:
+        logger.info("MyPCBench prep complete.")
+    else:
+        logger.warning("MyPCBench prep did not confirm completion; output tail: %s", output[-500:])
+
+
 def _post_reset_network_check(env, example, args):
     """Post-reset network verification shared by both providers."""
+    if _mypcbench_enabled():
+        # MyPCBench tasks run with no_initial_setup (no website/Chrome preset),
+        # so the Chrome-reload path below does not apply. Run MyPCBench's own
+        # per-boot prep instead.
+        _mypcbench_prepare_env(env, args)
+        return
     if not _check_vm_network(env):
         logger.warning("Network still down after reset + wait, reloading Chrome URL...")
         url = example.get("source", "")

@@ -74,6 +74,33 @@ curl -L \
   https://raw.githubusercontent.com/ljang0/Odysseys/main/data/odysseys.json
 ```
 
+### MyPCBench Data and VM Image
+
+[MyPCBench](https://mypcbench.com) is a personal-assistant CUA benchmark: 184
+rubric-graded tasks on a seeded QEMU/KVM Ubuntu VM (persona Michael Scott) whose
+in-VM Control API is OSWorld-compatible. MACU runs it as a generic CUA benchmark
+under the **apptainer (QEMU)** provider, so each parallel CUA subagent gets its
+own CoW-overlay clone of the VM state.
+
+Clone MyPCBench and fetch its qcow2 image (no Docker/root required):
+
+```bash
+git clone https://github.com/ljang0/MyPCBench ../MyPCBench
+bash ../MyPCBench/scripts/get-eval-image.sh --out ../MyPCBench/mypcbench-vm
+# Point MACU's apptainer overlay cloning at the MyPCBench image:
+export MACU_APPTAINER_BASE_IMAGE="$(realpath ../MyPCBench/mypcbench-vm/mypcbench.qcow2)"
+```
+
+Convert MyPCBench's task file into a MACU task list (also the rubric source for
+offline judging):
+
+```bash
+mkdir -p data/mypcbench
+python scripts/convert_mypcbench_tasks.py \
+  ../MyPCBench/tasks/final/all_tasks_with_grading.json \
+  data/mypcbench/mypcbench_tasks.json
+```
+
 ### API Keys
 
 Copy `.example_env` to a local `.env`, replace the dummy values, then export them before launching MACU:
@@ -134,6 +161,10 @@ To run Online-Mind2Web or Odysseys directly with `run_macu.py`, use the same com
 | --- | --- | --- |
 | Online-Mind2Web | `data/online_m2w/Online_Mind2Web.json` | `runs/online_m2w_macu` |
 | Odysseys | `data/odysseys/odysseys.json` | `runs/odysseys_macu` |
+| MyPCBench | `data/mypcbench/mypcbench_tasks.json` | `runs/mypcbench_macu` (see below) |
+
+MyPCBench is run on its own VM image under the apptainer (QEMU) provider, so it
+uses a slightly different command — see [Running MyPCBench](#running-mypcbench).
 
 To use GPT-5.4-mini as the CUA subagent instead of vLLM-backed Qwen, switch the CUA provider and model:
 
@@ -150,6 +181,41 @@ python run_macu.py data/osworld/evaluation_examples/test_small.json \
 ```
 
 Use `--task-id <id>` to run one task from a larger task file. OSWorld runs call the OSWorld evaluator at the end.
+
+### Running MyPCBench
+
+MyPCBench ships its own seeded VM image, so it runs under the **apptainer (QEMU)**
+provider with `MACU_APPTAINER_BASE_IMAGE` pointing at the MyPCBench qcow2 (see
+[MyPCBench Data and VM Image](#mypcbench-data-and-vm-image) for the one-time
+setup and task conversion). Export `MACU_MYPCBENCH=1` so each CUA worker runs
+MyPCBench's per-boot prep (DNS pin, chat-app LLM-key injection, and lazy app-DB
+seeding) against the freshly cloned VM before the agent acts. Requires a Linux
+host with `/dev/kvm`, apptainer, and ~16 GB RAM per parallel VM.
+
+```bash
+source .venv/bin/activate
+set -a && source .env && set +a
+export MACU_APPTAINER_BASE_IMAGE="$(realpath ../MyPCBench/mypcbench-vm/mypcbench.qcow2)"
+export MACU_MYPCBENCH=1
+
+# GPT-5.4-mini CUA subagents
+python run_macu.py data/mypcbench/mypcbench_tasks.json \
+  --result-dir runs/mypcbench_macu_gpt54mini \
+  --osworld-root "$OSWORLD_ROOT" \
+  --manager-provider anthropic --manager-model claude-opus-4-6 \
+  --cua-provider openai \
+  --max-parallelism 4 \
+  -- --headless --provider_name apptainer \
+     --model gpt-5.4-mini --max_steps 100 --sleep_after_execution 3.0
+```
+
+For local Qwen CUA workers, keep the vLLM server from the
+[Quick Start](#quick-start) running, export
+`OPENAI_BASE_URL=http://127.0.0.1:8000/v1`, and switch to `--cua-provider qwen`
+plus `--model Qwen/Qwen3.6-27B` (the `--result-dir` and everything else are the
+same). Use `--task-id <id>` to run a single MyPCBench task (start with one — the
+full 184-task set is a long, API-cost-heavy run). MyPCBench scores are produced
+offline by the rubric judge (next section), not at the end of the run.
 
 ### Output Layout
 
@@ -208,6 +274,24 @@ Odysseys-style runs can be judged per rubric:
   --num-workers 16 \
   --max-concurrent-rubrics 4
 ```
+
+MyPCBench runs are judged offline against their weighted rubrics. The judge is
+the same Gemini full-trajectory per-rubric judge MyPCBench uses (it was ported
+from Odysseys), and reports MyPCBench's **Perfect %** and **Rubric %** metrics,
+so a MACU run is directly comparable to a non-MACU single-agent MyPCBench run:
+
+```bash
+.venv/bin/python evals/mypcbench_eval.py \
+  --runs-dir runs/mypcbench_macu_qwen \
+  --task-source-json data/mypcbench/mypcbench_tasks.json \
+  --model gemini-3.1-flash-lite-preview \
+  --num-workers 8 \
+  --max-concurrent-rubrics 4
+```
+
+To compare MACU's multi-agent loop against the single-agent baseline, run the
+same CUA model both ways (MACU here, single-agent in the MyPCBench repo) and
+judge both — the metrics line up. See `evals/README.md` for details.
 
 ### Benchmark Results
 
@@ -329,4 +413,4 @@ Useful flags:
 
 ## Acknowledgements
 
-Our CUA subagent implementations were based off the official [OSWorld](https://github.com/xlang-ai/OSWorld/tree/main) implementations. Our evaluation scripts were directly lifted from the official [Online-Mind2Web](https://github.com/OSU-NLP-Group/Online-Mind2Web), [WebTailBench](https://github.com/microsoft/fara/blob/main/webeval/src/webeval/benchmarks/webtailbench/webtailbench.py) and [Odysseys](https://github.com/ljang0/Odysseys/) repositories.
+Our CUA subagent implementations were based off the official [OSWorld](https://github.com/xlang-ai/OSWorld/tree/main) implementations. Our evaluation scripts were directly lifted from the official [Online-Mind2Web](https://github.com/OSU-NLP-Group/Online-Mind2Web), [WebTailBench](https://github.com/microsoft/fara/blob/main/webeval/src/webeval/benchmarks/webtailbench/webtailbench.py) and [Odysseys](https://github.com/ljang0/Odysseys/) repositories. MyPCBench support uses the [MyPCBench](https://github.com/ljang0/MyPCBench) VM image and tasks; its rubric judge shares the Odysseys full-trajectory per-rubric implementation.
