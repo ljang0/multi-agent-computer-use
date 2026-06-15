@@ -243,17 +243,25 @@ class ApptainerProvider(Provider):
     # --------------------------------------------------------- Provider impl
     MAX_LAUNCH_RETRIES = 3
 
+    def _check_runtime_available(self) -> None:
+        """Verify the container runtime is usable before launching.
+
+        Overridden by subclasses that don't go through apptainer (e.g. the
+        bare-qemu provider checks for ``qemu-system-x86_64`` instead of a SIF).
+        """
+        if not os.path.exists(self.sif_path):
+            raise FileNotFoundError(
+                f"Apptainer SIF not found at {self.sif_path}. Set OSWORLD_APPTAINER_SIF "
+                f"to override."
+            )
+
     def start_emulator(self, path_to_vm: str, headless: bool, os_type: str = "Ubuntu"):
         # If a previous process (e.g. the CUA agent) left the VM running,
         # reconnect to it instead of cold-booting a new qemu.
         if self._try_reconnect(path_to_vm):
             return
 
-        if not os.path.exists(self.sif_path):
-            raise FileNotFoundError(
-                f"Apptainer SIF not found at {self.sif_path}. Set OSWORLD_APPTAINER_SIF "
-                f"to override."
-            )
+        self._check_runtime_available()
 
         if not os.path.exists(path_to_vm):
             raise FileNotFoundError(f"VM disk not found: {path_to_vm}")

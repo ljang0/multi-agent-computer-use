@@ -184,13 +184,22 @@ Use `--task-id <id>` to run one task from a larger task file. OSWorld runs call 
 
 ### Running MyPCBench
 
-MyPCBench ships its own seeded VM image, so it runs under the **apptainer (QEMU)**
-provider with `MACU_APPTAINER_BASE_IMAGE` pointing at the MyPCBench qcow2 (see
-[MyPCBench Data and VM Image](#mypcbench-data-and-vm-image) for the one-time
-setup and task conversion). Export `MACU_MYPCBENCH=1` so each CUA worker runs
-MyPCBench's per-boot prep (DNS pin, chat-app LLM-key injection, and lazy app-DB
-seeding) against the freshly cloned VM before the agent acts. Requires a Linux
-host with `/dev/kvm`, apptainer, and ~16 GB RAM per parallel VM.
+MyPCBench ships its own seeded VM image, so it runs under one of MACU's local
+QEMU providers with `MACU_APPTAINER_BASE_IMAGE` pointing at the MyPCBench qcow2
+(see [MyPCBench Data and VM Image](#mypcbench-data-and-vm-image) for the one-time
+setup and task conversion). Pick the provider that matches your host:
+
+- **`--provider_name qemu`** — boots the image with bare `qemu-system-x86_64` +
+  KVM, like MyPCBench's own harness. Needs only `/dev/kvm`, QEMU, and host OVMF
+  firmware (the `ovmf` package). Best on GPU/compute nodes where apptainer's
+  unprivileged user namespaces are unavailable.
+- **`--provider_name apptainer`** — runs QEMU inside an apptainer SIF (no QEMU
+  on the host). Use when you already run OSWorld this way.
+
+Both give each parallel CUA subagent its own CoW-overlay clone of the VM. Export
+`MACU_MYPCBENCH=1` so each worker runs MyPCBench's per-boot prep (DNS pin,
+chat-app LLM-key injection, and lazy app-DB seeding) against the freshly cloned
+VM before the agent acts. Requires ~8–16 GB RAM per parallel VM.
 
 ```bash
 source .venv/bin/activate
@@ -198,14 +207,14 @@ set -a && source .env && set +a
 export MACU_APPTAINER_BASE_IMAGE="$(realpath ../MyPCBench/mypcbench-vm/mypcbench.qcow2)"
 export MACU_MYPCBENCH=1
 
-# GPT-5.4-mini CUA subagents
+# GPT-5.4-mini CUA subagents on bare KVM (--provider_name apptainer also works)
 python run_macu.py data/mypcbench/mypcbench_tasks.json \
   --result-dir runs/mypcbench_macu_gpt54mini \
   --osworld-root "$OSWORLD_ROOT" \
   --manager-provider anthropic --manager-model claude-opus-4-6 \
   --cua-provider openai \
   --max-parallelism 4 \
-  -- --headless --provider_name apptainer \
+  -- --headless --provider_name qemu \
      --model gpt-5.4-mini --max_steps 100 --sleep_after_execution 3.0
 ```
 

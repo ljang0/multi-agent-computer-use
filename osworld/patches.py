@@ -33,6 +33,7 @@ logger = logging.getLogger("osworld.patches")
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _APPTAINER_PKG_DIR = os.path.join(_HERE, "desktop_env", "providers", "apptainer")
+_QEMU_PKG_DIR = os.path.join(_HERE, "desktop_env", "providers", "qemu")
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +365,110 @@ def _register_apptainer_provider():
     )
 
 
+# ---------------------------------------------------------------------------
+# Out-of-tree bare-qemu provider registration (no apptainer/docker).
+#
+# Mirrors the apptainer registration above: a distinct ``str`` sentinel (also
+# == "docker" so upstream validation passes, but a separate class so the factory
+# can route it to the qemu provider), a chained factory wrapper, and a
+# DesktopEnv.__init__ patch. Lives alongside apptainer so hosts with bare
+# QEMU+KVM but no apptainer can use ``provider_name="qemu"``.
+# ---------------------------------------------------------------------------
+
+
+class _QemuSentinel(str):
+    """``str`` equal to ``"docker"`` (to pass upstream validation) but a
+    distinct type so the patched factory routes it to the qemu provider."""
+
+    def __new__(cls):
+        return super().__new__(cls, "docker")
+
+
+def _register_qemu_provider():
+    """Register the in-repo qemu provider/manager and extend the factory."""
+    if "desktop_env.providers.qemu.provider" in sys.modules:
+        return  # already registered
+
+    if "desktop_env.providers.qemu" not in sys.modules:
+        pkg_init = os.path.join(_QEMU_PKG_DIR, "__init__.py")
+        spec = importlib.util.spec_from_file_location(
+            "desktop_env.providers.qemu",
+            pkg_init,
+            submodule_search_locations=[_QEMU_PKG_DIR],
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError("Could not load qemu package init")
+        pkg_mod = importlib.util.module_from_spec(spec)
+        sys.modules["desktop_env.providers.qemu"] = pkg_mod
+        spec.loader.exec_module(pkg_mod)
+
+    _load_in_repo_module(
+        "desktop_env.providers.qemu.manager",
+        os.path.join(_QEMU_PKG_DIR, "manager.py"),
+    )
+    _load_in_repo_module(
+        "desktop_env.providers.qemu.provider",
+        os.path.join(_QEMU_PKG_DIR, "provider.py"),
+    )
+
+    import desktop_env.providers as providers_pkg
+
+    _prev_factory = providers_pkg.create_vm_manager_and_provider
+
+    def _qemu_factory(provider_name, region, use_proxy=False):
+        if isinstance(provider_name, _QemuSentinel) or provider_name == "qemu":
+            from desktop_env.providers.qemu.manager import QemuVMManager
+            from desktop_env.providers.qemu.provider import QemuProvider
+            return QemuVMManager(), QemuProvider(region)
+        return _prev_factory(provider_name, region, use_proxy=use_proxy)
+
+    providers_pkg.create_vm_manager_and_provider = _qemu_factory
+    import desktop_env.desktop_env as de_mod
+    de_mod.create_vm_manager_and_provider = _qemu_factory
+
+    logger.info("Registered out-of-tree qemu provider from %s", _QEMU_PKG_DIR)
+
+
+def _patch_desktop_env_init_for_qemu():
+    """Wrap ``DesktopEnv.__init__`` so ``provider_name="qemu"`` is accepted.
+
+    Same sentinel trick as the apptainer init patch, with the qemu sentinel.
+    Composes with that patch: each wrapper handles its own provider name and
+    delegates everything else to the previously-installed ``__init__``.
+    """
+    from desktop_env.desktop_env import DesktopEnv
+
+    if getattr(DesktopEnv.__init__, "_qemu_patched", False):
+        return
+
+    _prev_init = DesktopEnv.__init__
+
+    def _patched_init(self, *args, **kwargs):
+        pn = kwargs.get("provider_name", None)
+        if pn is None and len(args) >= 1:
+            pn = args[0]
+
+        if pn == "qemu":
+            sentinel = _QemuSentinel()
+            if "provider_name" in kwargs:
+                kwargs["provider_name"] = sentinel
+            elif len(args) >= 1:
+                args = (sentinel,) + tuple(args[1:])
+            else:
+                kwargs["provider_name"] = sentinel
+            _prev_init(self, *args, **kwargs)
+            self.provider_name = "qemu"
+        else:
+            _prev_init(self, *args, **kwargs)
+
+    _patched_init._qemu_patched = True
+    # Preserve the apptainer patch marker so its idempotency guard still holds.
+    if getattr(_prev_init, "_apptainer_patched", False):
+        _patched_init._apptainer_patched = True
+    DesktopEnv.__init__ = _patched_init
+    logger.info("Patched DesktopEnv.__init__ to accept provider_name='qemu'")
+
+
 def _patch_desktop_env_init_for_apptainer():
     """Wrap ``DesktopEnv.__init__`` so ``provider_name="apptainer"`` is accepted.
 
@@ -541,5 +646,9 @@ def apply():
     _patch_desktop_env_get_obs_for_resolution()
     _register_apptainer_provider()
     _patch_desktop_env_init_for_apptainer()
+    # qemu registration chains onto the apptainer factory / init wrappers, so it
+    # must be applied after them.
+    _register_qemu_provider()
+    _patch_desktop_env_init_for_qemu()
     _patch_desktop_env_init_for_resolution()
     _patch_setup_controller_save_dialog()

@@ -531,6 +531,19 @@ _APPTAINER_SIF_PATH = os.environ.get(
 )
 _APPTAINER_BASE_IMAGE: Optional[str] = None
 
+# Which local-overlay backend the orchestrator is using: "apptainer" (run
+# qemu-img inside the SIF) or "qemu" (run qemu-img directly on the host). Set by
+# macu_runtime from --provider_name. Only affects HOW overlays are minted; the
+# overlay layout, QMP state save/restore, and kill paths are identical.
+_OVERLAY_BACKEND = "apptainer"
+
+
+def set_overlay_backend(name: str) -> None:
+    """Select the local-overlay backend ("apptainer" or "qemu")."""
+    global _OVERLAY_BACKEND
+    if name in ("apptainer", "qemu"):
+        _OVERLAY_BACKEND = name
+
 
 def _apptainer_resolve_base_image() -> str:
     global _APPTAINER_BASE_IMAGE
@@ -551,41 +564,35 @@ def _apptainer_resolve_base_image() -> str:
 
 
 def _apptainer_create_overlay_from(backing: str, label: str = "") -> str:
-    """Create a qcow2 overlay backed by *backing*."""
+    """Create a qcow2 overlay backed by *backing*.
+
+    Uses host ``qemu-img`` when the overlay backend is "qemu", otherwise runs
+    ``qemu-img`` inside the apptainer SIF.
+    """
     backing_abs = os.path.abspath(backing)
     os.makedirs(_APPTAINER_OVERLAY_DIR, exist_ok=True)
     overlay_name = f"overlay_{int(time.time())}_{uuid.uuid4().hex[:8]}.qcow2"
     overlay_path = os.path.join(_APPTAINER_OVERLAY_DIR, overlay_name)
-    bind_dirs = sorted({_APPTAINER_OVERLAY_DIR, os.path.dirname(backing_abs)})
-    bind_args = []
-    for directory in bind_dirs:
-        bind_args += ["--bind", f"{directory}:{directory}"]
+    create_args = ["qemu-img", "create", "-f", "qcow2", "-b", backing_abs, "-F", "qcow2", overlay_path]
+    if _OVERLAY_BACKEND == "qemu":
+        cmd = create_args
+    else:
+        bind_dirs = sorted({_APPTAINER_OVERLAY_DIR, os.path.dirname(backing_abs)})
+        bind_args = []
+        for directory in bind_dirs:
+            bind_args += ["--bind", f"{directory}:{directory}"]
+        cmd = ["apptainer", "exec", *bind_args, _APPTAINER_SIF_PATH, *create_args]
     try:
-        subprocess.run(
-            [
-                "apptainer",
-                "exec",
-                *bind_args,
-                _APPTAINER_SIF_PATH,
-                "qemu-img",
-                "create",
-                "-f",
-                "qcow2",
-                "-b",
-                backing_abs,
-                "-F",
-                "qcow2",
-                overlay_path,
-            ],
-            check=True,
-            capture_output=True,
-        )
+        subprocess.run(cmd, check=True, capture_output=True)
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(
-            f"Failed to create apptainer overlay from {backing} for [{label}]: "
+            f"Failed to create {_OVERLAY_BACKEND} overlay from {backing} for [{label}]: "
             f"{exc.stderr.decode(errors='ignore')}"
         )
-    logger.info("Created apptainer overlay %s (backing %s) for [%s]", overlay_path, backing_abs, label)
+    logger.info(
+        "Created %s overlay %s (backing %s) for [%s]",
+        _OVERLAY_BACKEND, overlay_path, backing_abs, label,
+    )
     return overlay_path
 
 
@@ -742,7 +749,9 @@ def _take_initial_vm_screenshot(
             headless = True
         if arg == "--env_ready_wait_seconds" and i + 1 < len(cua_args):
             wait_seconds = float(cua_args[i + 1])
-    use_apptainer = provider_name == "apptainer"
+    if provider_name == "qemu":
+        set_overlay_backend("qemu")
+    use_apptainer = provider_name in ("apptainer", "qemu")
 
     if use_apptainer:
         vm_path = _apptainer_create_overlay(f"scout_{task_id}")

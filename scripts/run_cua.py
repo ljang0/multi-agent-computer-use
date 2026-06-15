@@ -155,7 +155,7 @@ def config() -> argparse.Namespace:
         "--provider_name",
         type=str,
         default="vmware",
-        choices=["aws", "virtualbox", "vmware", "docker", "azure", "aliyun", "apptainer"],
+        choices=["aws", "virtualbox", "vmware", "docker", "azure", "aliyun", "apptainer", "qemu"],
         help="Provider name",
     )
     parser.add_argument("--client_password", type=str, default="", help="Client password")
@@ -766,13 +766,34 @@ def _mypcbench_prep_script(email: str, api_key: str) -> str:
     return "\n".join(lines)
 
 
+def _mypcbench_exec_shell(env, command: str, timeout: int = 600) -> dict:
+    """Run a shell command in the guest via the Control API ``/execute``.
+
+    Goes straight to ``/execute`` with ``shell=True`` rather than the OSWorld
+    controller's ``execute_python_command``, which hardcodes the ``python``
+    interpreter -- absent in the MyPCBench image (it ships ``python3``). Returns
+    the parsed JSON response dict.
+    """
+    import requests as _requests
+
+    base = getattr(env.controller, "http_server", None)
+    if not base:
+        base = f"http://{getattr(env, 'vm_ip', 'localhost')}:{getattr(env, 'server_port', 5000)}"
+    resp = _requests.post(
+        base + "/execute",
+        headers={"Content-Type": "application/json"},
+        json={"command": command, "shell": True},
+        timeout=timeout,
+    )
+    return resp.json()
+
+
 def _mypcbench_prepare_env(env, args) -> None:
     """Run MyPCBench's per-boot readiness prep inside the guest (best-effort).
 
-    Executed via the OSWorld controller's ``execute_python_command`` -- the one
-    general exec method it exposes -- by wrapping the prep script in a single
-    ``subprocess.run(..., shell=True)`` call. Never raises: a prep failure is
-    logged and the run proceeds (the agent may just see emptier app state).
+    Pipes the generated prep script into ``bash`` via the Control API
+    ``/execute`` (shell=True). Never raises: a prep failure is logged and the
+    run proceeds (the agent may just see emptier app state).
     """
     email = (os.environ.get("MACU_MYPCBENCH_EMAIL") or _MYPCBENCH_DEFAULT_EMAIL).strip()
     api_key = (os.environ.get("OPENAI_API_KEY") or "").strip().strip('"')
@@ -781,16 +802,10 @@ def _mypcbench_prepare_env(env, args) -> None:
 
     script = _mypcbench_prep_script(email, api_key)
     b64 = base64.b64encode(script.encode()).decode()
-    py = (
-        "import subprocess\n"
-        f"r = subprocess.run('echo {b64} | base64 -d | bash', shell=True,"
-        " capture_output=True, text=True, timeout=600)\n"
-        "print(r.stdout)\n"
-        "import sys as _s; _s.stderr.write(r.stderr or '')\n"
-    )
+    command = f"echo {b64} | base64 -d | bash"
     logger.info("MyPCBench prep: seeding app DBs + injecting LLM key (persona=%s)...", email)
     try:
-        result = env.controller.execute_python_command(py)
+        result = _mypcbench_exec_shell(env, command, timeout=600)
     except Exception as exc:  # noqa: BLE001
         logger.warning("MyPCBench prep failed (non-fatal): %s", exc)
         return

@@ -73,6 +73,7 @@ from utils.vm_utils import (
     _take_subtask_snapshot,
     read_vm_info_from_dir,
     reset_vm_pool,
+    set_overlay_backend,
 )
 
 logging.basicConfig(
@@ -413,7 +414,13 @@ class _RunSingleGraphRunner:
             )
 
         self.cua_model = self._extract_cua_arg("--model", "")
-        self.use_apptainer = self._extract_cua_arg("--provider_name", "vmware") == "apptainer"
+        # "apptainer" and "qemu" are both local-overlay providers: each subagent
+        # boots its own CoW overlay with QMP state save/restore. They differ only
+        # in whether qemu runs inside a SIF (apptainer) or directly (qemu).
+        _provider = self._extract_cua_arg("--provider_name", "vmware")
+        self.use_apptainer = _provider in ("apptainer", "qemu")
+        if _provider == "qemu":
+            set_overlay_backend("qemu")
         self.scout_overlay_path: Optional[str] = None
         self.graph: dict = {}
 

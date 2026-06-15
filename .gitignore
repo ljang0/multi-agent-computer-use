@@ -15,4 +15,10 @@ data/
 .vmware_lck
 .vmware_vms
 
+# Local QEMU/apptainer provider runtime state (overlays, instance dirs, SIFs).
+# Anchored to repo root so the provider source dir
+# (osworld/desktop_env/providers/apptainer/) is NOT ignored.
+/apptainer/
+/osworld_vms/
+
 .git.old
