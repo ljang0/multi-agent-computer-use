@@ -258,6 +258,14 @@ We have implemented several models to use as CUA subagents (more to come!):
 | `openai` | GPT-5.4 CUA | `gpt-5.4-mini` or `gpt-5.4` | Uses `OPENAI_API_KEY` |
 | `qwen` | Qwen CUA via OpenAI-compatible vLLM | `Qwen/Qwen3.6-27B` | Uses `OPENAI_BASE_URL`; `OPENAI_API_KEY` can be a dummy value for local vLLM |
 
+The Qwen CUA agent is computer-only by default. Pass `--cua_bash` (or export
+`MACU_CUA_BASH=1`) to also give it a **bash** tool — computer + bash, matching
+MyPCBench's `qwen_cuabash` main agent. The model invokes it as
+`<tool_call><function=bash><parameter=command>…</parameter></function></tool_call>`;
+the command runs in the guest via the Control API and its stdout/stderr is fed
+back the next turn. Without the flag it stays the `qwen_cua` (computer-only)
+ablation.
+
 Manager providers are selected with `--manager-provider {anthropic,openai,google,huggingface}` and `--manager-model`.
 
 ## Evaluation

@@ -95,6 +95,32 @@ def _contains_infeasible_verdict(text: str) -> bool:
     return any(pattern.search(text or "") for pattern in INFEASIBLE_VERDICT_PATTERNS)
 
 
+# Bash tool, advertised in the system prompt as an additional XML tool when
+# enable_bash=True. Mirrors MyPCBench's qwen_cuabash agent so the computer+bash
+# action space matches the paper's Qwen main. The command runs in the guest via
+# the Control API /execute (shell=True); stdout/stderr is fed back the next turn
+# wrapped in <tool_response>. Parsing/execution/feedback live in the runner
+# (scripts/run_cua.py), which holds the env handle.
+_BASH_TOOL_DESCRIPTION = """## Additional tool: bash
+
+You have access to a bash tool for interacting with the Linux desktop's shell.
+Invoke it via the same XML format as `computer_use`, with `function=bash`:
+
+<tool_call>
+<function=bash>
+<parameter=command>your shell command here</parameter>
+</function>
+</tool_call>
+
+The command runs in the VM as user `user` (sudo password: {CLIENT_PASSWORD}).
+The stdout / stderr will appear in the next user turn wrapped in
+<tool_response>...</tool_response>. Use bash for read-only data work --
+file inspection (`ls`, `cat`, `find`), querying local SQLite DBs, parsing or
+computing over text. Use the computer_use (GUI) tool to actually perform what
+the user asked in the visible environment; don't substitute shell exploration
+for visible action."""
+
+
 class Qwen35VLAgent:
     """
     Lightweight Qwen3.5/3.6 agent.
@@ -136,6 +162,8 @@ class Qwen35VLAgent:
         max_pixels: int = 16 * 16 * 4 * 6400,
         use_native_tool_calling: Optional[bool] = None,
         max_tool_calls_per_turn: int = 10,
+        enable_bash: bool = False,
+        client_password: str = "password",
     ):
         self.platform = platform
         self.model = model
@@ -164,6 +192,13 @@ class Qwen35VLAgent:
             use_native_tool_calling = _env_flag("QWEN35VL_USE_NATIVE_TOOLS", True)
         self.use_native_tool_calling = bool(use_native_tool_calling)
         self.max_tool_calls_per_turn = int(max_tool_calls_per_turn)
+        self.enable_bash = bool(enable_bash)
+        self.client_password = client_password
+        self.bash_tool_description = (
+            _BASH_TOOL_DESCRIPTION.format(CLIENT_PASSWORD=client_password)
+            if self.enable_bash
+            else ""
+        )
 
         if action_space != "pyautogui":
             raise ValueError("qwen35vl_agent only supports pyautogui action space")
@@ -452,6 +487,8 @@ class Qwen35VLAgent:
         }
 
         system_prompt = self._build_system_prompt(tools_def)
+        if self.bash_tool_description:
+            system_prompt = system_prompt + "\n\n" + self.bash_tool_description
         return system_prompt, tools_def
 
     def _build_system_prompt(self, tools_def: Dict, use_native: Optional[bool] = None) -> str:

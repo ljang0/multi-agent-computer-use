@@ -44,16 +44,22 @@ import datetime
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
 from multiprocessing import Manager, Process, current_process
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
+
+
+def _env_flag_true(name: str) -> bool:
+    """Return True when env var *name* is set to a truthy value."""
+    return str(os.environ.get(name, "")).strip().lower() in ("1", "true", "yes", "on")
 
 DEFAULT_OSWORLD_ROOT = Path(os.environ.get("OSWORLD_ROOT", "OSWorld"))
 if str(DEFAULT_OSWORLD_ROOT) not in sys.path:
@@ -197,6 +203,15 @@ def config() -> argparse.Namespace:
     parser.add_argument("--preserve_reasoning_content", action="store_true", help="Preserve raw reasoning content from vllm in step trajectory (qwen only)")
     parser.add_argument("--disable_native_tool_calling", action="store_true", help="Disable OpenAI-compatible native tool calls for Qwen and use XML prompting only")
     parser.add_argument("--max_tool_calls_per_turn", type=int, default=10, help="Maximum Qwen computer_use tool calls to execute from one model turn")
+    parser.add_argument(
+        "--cua_bash",
+        action="store_true",
+        default=_env_flag_true("MACU_CUA_BASH"),
+        help=(
+            "Give the Qwen CUA agent a bash tool (computer + bash, MyPCBench "
+            "qwen_cuabash parity). Also enabled via MACU_CUA_BASH=1."
+        ),
+    )
 
     # Agent config (openai-specific)
     parser.add_argument(
@@ -786,6 +801,97 @@ def _mypcbench_exec_shell(env, command: str, timeout: int = 600) -> dict:
         timeout=timeout,
     )
     return resp.json()
+
+
+# --- Qwen computer + bash (cuabash) support ---------------------------------
+# The agent advertises a bash tool in its system prompt (enable_bash); the model
+# emits it as `<tool_call><function=bash><parameter=command>...`. We parse that
+# out of the response text, run it in the guest, and feed stdout/stderr back the
+# next turn wrapped in <tool_response>. Ported from MyPCBench's qwen_cuabash.
+_BASH_TOOL_CALL_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
+_BASH_COMMAND_RE = re.compile(r"<parameter=command>\s*(.*?)\s*</parameter>", re.DOTALL)
+
+
+def _extract_bash_command(response: str) -> Optional[str]:
+    """Return the bash command from a `<function=bash>` tool call, or None."""
+    if not response or "<function=bash>" not in response:
+        return None
+    for block in _BASH_TOOL_CALL_RE.finditer(response):
+        body = block.group(1)
+        if "<function=bash>" not in body:
+            continue
+        m = _BASH_COMMAND_RE.search(body)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+def _run_cua_bash(env, command: str, max_output: int = 10000) -> str:
+    """Execute a bash command in the guest and format stdout/stderr/exit code."""
+    if not command:
+        return "(no command)"
+    try:
+        result = _mypcbench_exec_shell(env, command, timeout=120)
+    except Exception as exc:  # noqa: BLE001
+        return f"Error: {exc}"
+    output = (result.get("output", "") or "") if isinstance(result, dict) else str(result or "")
+    error = (result.get("error", "") or "") if isinstance(result, dict) else ""
+    rc = result.get("returncode", -1) if isinstance(result, dict) else -1
+    parts = []
+    if output:
+        parts.append(output)
+    if error:
+        parts.append(f"stderr: {error}")
+    if rc not in (0, None):
+        parts.append(f"(exit code {rc})")
+    text = "\n".join(parts) if parts else "(no output)"
+    if len(text) > max_output:
+        text = text[:max_output] + "\n... (truncated)"
+    return text
+
+
+def _apply_pending_bash(instruction: str, pending_bash: str) -> str:
+    """Prepend a staged bash result to the next turn's instruction."""
+    if not pending_bash:
+        return instruction
+    return f"<tool_response>\n{pending_bash}\n</tool_response>\n\n{instruction}"
+
+
+def _write_bash_traj_row(result_dir, step_num, command, response, reasoning, bash_output, obs, model_usage):
+    """Record a bash tool-call step in traj.jsonl (with the current screenshot)
+    so the offline judge sees that the agent inspected the system via shell."""
+    ts = datetime.datetime.now().strftime("%Y%m%d@%H%M%S%f")
+    screenshot_name = f"step_{step_num}_{ts}.png"
+    try:
+        if isinstance(obs, dict) and obs.get("screenshot") is not None:
+            with open(os.path.join(result_dir, screenshot_name), "wb") as fh:
+                fh.write(obs["screenshot"])
+        else:
+            screenshot_name = ""
+    except Exception:  # noqa: BLE001
+        screenshot_name = ""
+    try:
+        with open(os.path.join(result_dir, "traj.jsonl"), "a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "step_num": step_num,
+                        "action_timestamp": ts,
+                        "action": f"bash: {command}",
+                        "response": response,
+                        "reasoning": reasoning,
+                        "reward": 0,
+                        "done": False,
+                        "info": {"bash_output": (bash_output or "")[:2000]},
+                        "screenshot_file": screenshot_name,
+                        "model_usage": model_usage,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to write bash traj row: %s", exc)
 
 
 def _mypcbench_prepare_env(env, args) -> None:
@@ -1422,6 +1528,8 @@ def _run_single_example_qwen(
     done = False
     step_idx = 0
     final_action = None
+    cua_bash = getattr(args, "cua_bash", False)
+    pending_bash = ""
 
     env.controller.start_recording()
     try:
@@ -1445,9 +1553,11 @@ def _run_single_example_qwen(
             #     handle.write(obs["screenshot"])
 
             inference_snapshot = _qwen_inference_snapshot(agent)
+            eff_instruction = _apply_pending_bash(instruction, pending_bash)
+            pending_bash = ""
             try:
                 response, actions = _predict_qwen_with_retries(
-                    agent, instruction, obs, step_idx
+                    agent, eff_instruction, obs, step_idx
                 )
             except Exception as _pred_exc:
                 logger.warning("Step %d: agent.predict failed (%s), skipping step", step_idx + 1, _pred_exc)
@@ -1455,7 +1565,20 @@ def _run_single_example_qwen(
                 continue
             model_usage = _qwen_model_usage_since(agent, inference_snapshot)
             reasoning = agent.reasonings[-1] if getattr(agent, "reasonings", None) else ""
+
+            # computer + bash: run any bash tool call out-of-band and stage its
+            # output for the next turn. A bash-only turn (no GUI action) records
+            # a trajectory row and continues rather than ending the episode.
+            bash_cmd = _extract_bash_command(response) if cua_bash else None
+            if bash_cmd:
+                logger.info("Step %d bash: %s", step_idx + 1, bash_cmd[:160])
+                pending_bash = _run_cua_bash(env, bash_cmd)
+                _write_bash_traj_row(example_result_dir, step_idx + 1, bash_cmd, response, reasoning, pending_bash, obs, model_usage)
+
             if not actions:
+                if bash_cmd:
+                    step_idx += 1
+                    continue
                 logger.warning("No actions after all retries at step %d, stopping.", step_idx + 1)
                 break
 
@@ -1581,14 +1704,25 @@ def _run_single_example_qwen(
                         inference_snapshot = _qwen_inference_snapshot(agent)
                         response, actions = _predict_qwen_with_retries(
                             agent,
-                            instruction,
+                            _apply_pending_bash(instruction, pending_bash),
                             obs,
                             step_idx,
                             log_prefix="Followup: ",
                         )
+                        pending_bash = ""
                     model_usage = _qwen_model_usage_since(agent, inference_snapshot)
                     reasoning = agent.reasonings[-1] if getattr(agent, "reasonings", None) else ""
+
+                    bash_cmd = _extract_bash_command(response) if cua_bash else None
+                    if bash_cmd:
+                        logger.info("Followup step %d bash: %s", step_idx + 1, bash_cmd[:160])
+                        pending_bash = _run_cua_bash(env, bash_cmd)
+                        _write_bash_traj_row(example_result_dir, step_idx + 1, bash_cmd, response, reasoning, pending_bash, obs, model_usage)
+
                     if not actions:
+                        if bash_cmd:
+                            step_idx += 1
+                            continue
                         logger.warning("Followup: no actions after retries at step %d, stopping.", step_idx + 1)
                         break
 
@@ -2060,6 +2194,8 @@ def _create_agent(env, args):
             preserve_reasoning_content=args.preserve_reasoning_content,
             use_native_tool_calling=not args.disable_native_tool_calling,
             max_tool_calls_per_turn=args.max_tool_calls_per_turn,
+            enable_bash=getattr(args, "cua_bash", False),
+            client_password=args.client_password,
         )
     else:
         return GPT54Agent(
