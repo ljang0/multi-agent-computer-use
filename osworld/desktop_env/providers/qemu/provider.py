@@ -191,11 +191,17 @@ class QemuProvider(ApptainerProvider):
             "-m", self.ram_size,
             "-drive", f"if=pflash,format=raw,readonly=on,file={code_dst}",
             "-drive", f"if=pflash,format=raw,file={vars_dst}",
-            "-hda", self.boot_overlay,
+            # MyPCBench's image is built for a virtio root disk; its reference
+            # launcher (agent-harness/env.py) boots virtio-blk with cache=unsafe.
+            # Match it instead of the apptainer provider's inherited -hda (IDE),
+            # which is slower and a different device model than the image expects.
+            "-drive", f"file={self.boot_overlay},format=qcow2,if=virtio,cache=unsafe,aio=threads",
             "-netdev", netdev,
             "-device", "virtio-net-pci,netdev=net0",
             "-device", "qemu-xhci,id=xhci",
             "-device", "usb-tablet",
+            # Match agent-harness/env.py's display adapter for render parity.
+            "-vga", "virtio",
             "-display", "none",
             "-vnc", f"127.0.0.1:{vnc_display}",
             "-qmp", f"unix:{self.instance_dir}/qmp.sock,server,nowait",
