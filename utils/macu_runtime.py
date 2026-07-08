@@ -178,6 +178,126 @@ def _merged_interval_seconds(
     return total
 
 
+_MACU_REPO_ROOT = Path(__file__).resolve().parent.parent
+_DEFAULT_MYPCBENCH_CUA_SCRIPT = str(_MACU_REPO_ROOT / "scripts" / "run_cua_mypcbench.py")
+
+_MYPCBENCH_CONTEXT_CACHE: Optional[str] = None
+
+
+def _mypcbench_manager_context(args: argparse.Namespace) -> str:
+    """Return MyPCBench's environment context for the manager's decomposition.
+
+    Loads MyPCBench's own ``MYPCBENCH_CONTEXT`` (persona, app ports, conventions)
+    from the configured harness so the manager decomposes tasks with the same
+    world knowledge the subagents get. Falls back to a short embedded note if the
+    harness can't be imported.
+    """
+    # Cache only the raw template (the harness import), NOT the formatted string —
+    # a long-lived worker process spans many tasks and CURRENT_DATE must be filled
+    # fresh per call (else a run crossing midnight bakes in yesterday's date).
+    global _MYPCBENCH_CONTEXT_CACHE
+    fallback = (
+        "## Environment\nYou are decomposing a task for the MyPCBench desktop "
+        "(Ubuntu, persona Michael Scott) with ~17 local web apps and LibreOffice. "
+        "Subagents have a screenshot+mouse/keyboard tool AND a bash shell."
+    )
+    if _MYPCBENCH_CONTEXT_CACHE is None:
+        _MYPCBENCH_CONTEXT_CACHE = ""  # mark attempted; "" => use fallback, no retry
+        harness = getattr(args, "mypcbench_harness", None)
+        if harness:
+            try:
+                if harness not in sys.path:
+                    sys.path.insert(0, harness)
+                from agents.prompts import MYPCBENCH_CONTEXT  # type: ignore
+                _MYPCBENCH_CONTEXT_CACHE = MYPCBENCH_CONTEXT
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not load MyPCBench context for manager: %s", exc)
+    if not _MYPCBENCH_CONTEXT_CACHE:
+        return fallback
+    from datetime import date as _date
+    client_password = getattr(args, "client_password", None) or "password"
+    return _MYPCBENCH_CONTEXT_CACHE.format(
+        CLIENT_PASSWORD=client_password,
+        CURRENT_DATE=_date.today().strftime("%A, %B %d, %Y"),
+    )
+
+
+def _extract_flag_value(argv: list[str], flag: str, default: str = "") -> str:
+    """Return the value following ``flag`` in ``argv`` (or ``default``)."""
+    for i, tok in enumerate(argv):
+        if tok == flag and i + 1 < len(argv):
+            return argv[i + 1]
+        if tok.startswith(flag + "="):
+            return tok.split("=", 1)[1]
+    return default
+
+
+def _launch_mypcbench_subtask(
+    *,
+    logical_subtask_id: str,
+    subtask_dir: Path,
+    task_path: Path,
+    instruction: str,
+    run_dir: Path,
+    args: argparse.Namespace,
+    cua_args: list[str],
+) -> CUAProcess:
+    """Launch a MyPCBench CUA subprocess (own QEMU VM + MyPCBench bash+cua agent).
+
+    Mirrors ``launch_cua_subtask``'s result contract but invokes
+    ``scripts/run_cua_mypcbench.py`` instead of the OSWorld runner. No OSWorld
+    example/config is written — MyPCBench's persona is pre-seeded in the qcow2.
+    """
+    result_dir = (subtask_dir / "results").resolve()
+    result_dir.mkdir(parents=True, exist_ok=True)
+    vm_info_path = str((subtask_dir / "vm_info.json").resolve())
+
+    # Globally-unique container name → unique QEMU overlay + pid per (task, subtask).
+    container_name = f"{run_dir.name}-{logical_subtask_id}"
+
+    model = _extract_flag_value(cua_args, "--model", "") or getattr(args, "model", "") \
+        or "qwen35-vl"
+    agent_type = getattr(args, "mypcbench_agent_type", None) \
+        or _extract_flag_value(cua_args, "--agent-type", "") or "qwen_cuabash"
+    cua_script = getattr(args, "mypcbench_cua_script", None) or _DEFAULT_MYPCBENCH_CUA_SCRIPT
+
+    cmd = [
+        args.python,
+        cua_script,
+        "--task-json", str(task_path),
+        "--result-dir", str(result_dir),
+        "--agent-type", agent_type,
+        "--model", model,
+        "--max-steps", str(args.max_steps),
+        "--sleep-after-execution", str(args.sleep_after_execution),
+        "--container-name", container_name,
+        "--vm-info-path", vm_info_path,
+    ]
+    qcow2 = getattr(args, "mypcbench_qcow2", None)
+    if qcow2:
+        cmd.extend(["--qcow2-path", qcow2])
+    harness = getattr(args, "mypcbench_harness", None)
+    if harness:
+        cmd.extend(["--mypcbench-harness", harness])
+    if not getattr(args, "no_manager", False):
+        cmd.append("--enable-manager-followup")
+
+    log_path = subtask_dir / "subprocess.log"
+    log_file = open(log_path, "w")
+    logger.info("Launching MyPCBench CUA subprocess for [%s]: %s",
+                logical_subtask_id, " ".join(cmd))
+    proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)
+    _child_processes.append(proc)
+    return CUAProcess(
+        proc=proc,
+        subtask_id=logical_subtask_id,
+        log_file=log_file,
+        subtask_dir=subtask_dir,
+        result_dir=str(result_dir),
+        instruction=instruction,
+    )
+
+
 def launch_cua_subtask(
     subtask: dict,
     instruction: str,
@@ -191,6 +311,7 @@ def launch_cua_subtask(
     domain: Optional[str] = None,
     canonical_config: Optional[dict] = None,
     website_override: Optional[str] = None,
+    mypcbench: bool = False,
 ) -> CUAProcess:
     """Create temp task files and launch CUA subprocess for a subtask.
 
@@ -213,6 +334,26 @@ def launch_cua_subtask(
     logical_subtask_id = subtask["id"]
     subtask_dir = run_dir / logical_subtask_id
     subtask_dir.mkdir(parents=True, exist_ok=True)
+
+    if mypcbench:
+        # MyPCBench path: write a minimal task.json (no website/OSWorld config)
+        # and launch MyPCBench's own QEMU env + bash+cua agent.
+        task_path = subtask_dir.resolve() / "task.json"
+        with open(task_path, "w") as f:
+            json.dump([{
+                "task_id": logical_subtask_id,
+                "confirmed_task": instruction,
+                "no_initial_setup": True,
+            }], f, indent=2)
+        return _launch_mypcbench_subtask(
+            logical_subtask_id=logical_subtask_id,
+            subtask_dir=subtask_dir,
+            task_path=task_path,
+            instruction=instruction,
+            run_dir=run_dir,
+            args=args,
+            cua_args=cua_args,
+        )
 
     effective_website = args.website if website_override is None else website_override
 
@@ -393,6 +534,8 @@ class _RunSingleGraphRunner:
 
         self.osworld_domain = metadata.get("domain")
         self.is_osworld = bool(self.osworld_domain)
+        self.is_mypcbench = bool(metadata.get("mypcbench"))
+        self.mypcbench_grading = metadata.get("grading")
         self.task_website = metadata.get("website")
         self.no_initial_setup = (
             not self.is_osworld
@@ -555,8 +698,17 @@ class _RunSingleGraphRunner:
                     "Generating dependency graph for %s without initial VM screenshot...",
                     self.task_id,
                 )
+            manager_task_text = self.original_task_text
+            if self.is_mypcbench:
+                # Give the manager MyPCBench world knowledge for decomposition,
+                # without polluting the instruction sent to subagents / the judge.
+                manager_task_text = (
+                    _mypcbench_manager_context(self.args)
+                    + "\n\n## The user's request\n"
+                    + self.original_task_text
+                )
             graph, gen_usage, gen_errors = generate_validated_dependency_graph(
-                task_text=self.original_task_text,
+                task_text=manager_task_text,
                 prompt_yaml_path=MANAGER_GRAPH_PROMPT_PATH,
                 provider=self.args.manager_provider,
                 model=self.args.manager_model,
@@ -1061,6 +1213,7 @@ class _RunSingleGraphRunner:
                 domain=self.osworld_domain if self.is_osworld else None,
                 canonical_config=self.canonical_config if self.is_osworld else None,
                 website_override=website_override,
+                mypcbench=self.is_mypcbench,
             )
             started_at = time.time()
             self.running[launch.sid] = (proc, started_at)
@@ -1094,6 +1247,12 @@ class _RunSingleGraphRunner:
         )
         if self.no_initial_setup and not self.is_osworld:
             launch.skip_canonical_setup = True
+        if self.is_mypcbench:
+            # MyPCBench subtasks each boot their own fresh QEMU VM inside the
+            # subprocess runner — skip all vmware/apptainer pool allocation.
+            launch.skip_canonical_setup = True
+            self.skip_setup_by_sid[launch.sid] = launch.skip_canonical_setup
+            return launch
         self._maybe_clone_from_init_from(launch)
         self._maybe_apply_variant(launch)
         if launch.vm_path is None and not launch.is_variant:
@@ -1992,6 +2151,13 @@ def _run_with_tasks_file(args: argparse.Namespace, cua_args: list[str]) -> None:
                     task_metadata["website"] = task["website"]
                 if task.get("no_initial_setup") or task.get("blank_vm"):
                     task_metadata["no_initial_setup"] = True
+                if task.get("mypcbench"):
+                    # MyPCBench tasks: boot MyPCBench's own QEMU env + bash+cua
+                    # agent instead of OSWorld. Carry the rubric grading spec so
+                    # the offline judge can score the merged trajectory.
+                    task_metadata["mypcbench"] = True
+                    task_metadata["grading"] = task.get("grading")
+                    task_metadata["rubrics"] = task.get("rubrics")
             _RunSingleGraphRunner(str(graph_path), args, cua_args, task_metadata=task_metadata).run()
         except Exception:
             logger.exception("Failed on task %s, continuing to next", task_id)

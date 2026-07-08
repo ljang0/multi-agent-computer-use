@@ -148,6 +148,31 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
         help="Path to the local OSWorld checkout. Required for OSWorld-backed runs.",
     )
     parser.add_argument("--cua-provider", type=str, default="qwen", choices=["qwen", "openai"])
+    # MyPCBench-specific knobs (used only when the tasks file is a MyPCBench file).
+    parser.add_argument(
+        "--mypcbench-agent-type",
+        type=str,
+        default="qwen_cuabash",
+        help="MyPCBench bash+cua agent type (qwen_cuabash | claude_cuabash | openai_cuabash).",
+    )
+    parser.add_argument(
+        "--mypcbench-qcow2",
+        type=str,
+        default=None,
+        help="Base MyPCBench qcow2 image (defaults to MYPCBENCH_QCOW2 / the release image).",
+    )
+    parser.add_argument(
+        "--mypcbench-harness",
+        type=str,
+        default=os.environ.get("MYPCBENCH_HARNESS"),
+        help="Path to the MyPCBench agent-harness checkout (env.py + agents). "
+             "Required for mypcbench runs; defaults to $MYPCBENCH_HARNESS.",
+    )
+    parser.add_argument(
+        "--mypcbench-cua-script",
+        type=str,
+        default=str(PROJECT_ROOT / "scripts" / "run_cua_mypcbench.py"),
+    )
     parser.add_argument(
         "--manager-provider",
         type=str,
@@ -269,6 +294,9 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
         raise SystemExit(f"Tasks file does not exist or is not a file: {args.tasks_file}")
     with open(args.tasks_file, encoding="utf-8") as f:
         probe = json.load(f)
+    is_mypcbench_file = (
+        isinstance(probe, list) and probe and bool(probe[0].get("mypcbench"))
+    )
     if isinstance(probe, list):
         if probe and "confirmed_task" not in probe[0]:
             raise SystemExit(
@@ -287,9 +315,14 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
             f"(OSWorld domain->UUID map), got {type(probe).__name__}."
         )
 
-    if args.osworld_root is None:
+    # MyPCBench runs drive MyPCBench's own QEMU env, not OSWorld — no checkout needed.
+    if args.osworld_root is None and not is_mypcbench_file:
         parser.error("--osworld-root is required")
-    args.osworld_root = str(Path(args.osworld_root).resolve())
+    if is_mypcbench_file and not args.mypcbench_harness:
+        parser.error(
+            "--mypcbench-harness (or $MYPCBENCH_HARNESS) is required for mypcbench runs")
+    if args.osworld_root is not None:
+        args.osworld_root = str(Path(args.osworld_root).resolve())
 
     return args, cua_args
 
@@ -337,7 +370,7 @@ class _RunSingleGraphRunner(_RUNTIME_RUNNER):
             total_manager_cost,
             total_cost,
         )
-        if not self.use_apptainer:
+        if not self.use_apptainer and not getattr(self, "is_mypcbench", False):
             reset_vm_pool(self.args, run_dir=self.run_dir)
 
     def _task_elapsed_seconds(self) -> float:

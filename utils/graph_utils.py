@@ -212,7 +212,27 @@ def get_all_subtasks(graph: dict, no_manager: bool = False) -> list[dict]:
         agg = graph["dependency_graph"].get("aggregation")
         if agg:
             subtasks.append(agg)
+    for st in subtasks:
+        _normalize_subtask_instruction(st)
     return subtasks
+
+
+def _normalize_subtask_instruction(st: dict) -> None:
+    """Ensure each subtask carries an ``instruction`` key.
+
+    Weaker managers occasionally emit the field under a plural/alternate key
+    (e.g. ``instructions``) or omit it entirely; without this a single
+    malformed node would crash the whole task at launch. Fall back to the
+    plural alias, then to ``description``.
+    """
+    if st.get("instruction"):
+        return
+    for alias in ("instructions", "description"):
+        val = st.get(alias)
+        if val:
+            st["instruction"] = val
+            return
+    st.setdefault("instruction", "")
 
 
 def topological_sort_levels(all_subtasks: list[dict]) -> list[list[dict]]:

@@ -91,7 +91,10 @@ def save_manager_response(
     response_path = prompt_path.with_name(response_name)
     with open(response_path, "w") as f:
         f.write("--- raw_response ---\n")
-        f.write(raw_response)
+        # A reasoning manager (e.g. Qwen) can spend its whole budget on <think>
+        # and return None content. Persist it as empty rather than crashing the
+        # task; downstream parsing treats empty/None as a retryable failure.
+        f.write(raw_response if isinstance(raw_response, str) else "")
         f.write("\n")
         if usage is not None:
             f.write("--- usage ---\n")
@@ -100,6 +103,10 @@ def save_manager_response(
             f.write(f"output_tokens: {usage.output_tokens}\n")
             f.write(f"cost_usd: {usage.cost_usd:.6f}\n")
             f.write(f"inference_seconds: {usage.inference_seconds:.3f}\n")
+            # Prompt-cache breakdown (Anthropic manager) for cache-hit visibility.
+            if usage.cache_read_input_tokens or usage.cache_creation_input_tokens:
+                f.write(f"cache_read_input_tokens: {usage.cache_read_input_tokens}\n")
+                f.write(f"cache_creation_input_tokens: {usage.cache_creation_input_tokens}\n")
     return response_path
 
 
@@ -241,12 +248,13 @@ def call_manager_for_subtasks(
         try:
             parsed = parse_json_response(raw_response)
             if isinstance(parsed, dict):
-                refined[st["id"]] = parsed.get("final_response", raw_response)
+                refined[st["id"]] = parsed.get("final_response", raw_response) or ""
             else:
-                refined[st["id"]] = raw_response
+                refined[st["id"]] = raw_response or ""
         except (json.JSONDecodeError, AttributeError):
-            # Use raw response if JSON parsing fails
-            refined[st["id"]] = raw_response
+            # Use raw response if JSON parsing fails; coerce None (a reasoning
+            # manager can return no content) to "" so it never poisons results.
+            refined[st["id"]] = raw_response if isinstance(raw_response, str) else ""
 
         # Parse the manager's chosen VM (or fall back).
         if vm_candidates and final_vm_choice is not None:

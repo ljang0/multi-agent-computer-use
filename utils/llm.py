@@ -52,6 +52,26 @@ def compute_cost(model: str, input_tokens: int, output_tokens: int) -> float:
     return input_cost + output_cost
 
 
+def compute_cost_cached(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int = 0,
+    cache_creation_tokens: int = 0,
+) -> float:
+    """Cost including Anthropic prompt-cache pricing: cache *writes* cost 1.25x
+    the base input rate, cache *reads* cost 0.1x. ``input_tokens`` here is the
+    uncached input (the API reports cached tokens separately)."""
+    rates = MODEL_RATES.get(model)
+    if not rates:
+        return 0.0
+    in_rate = rates["input"] / TOKENS_PER_MILLION
+    base = input_tokens * in_rate + output_tokens / TOKENS_PER_MILLION * rates["output"]
+    base += cache_creation_tokens * in_rate * 1.25
+    base += cache_read_tokens * in_rate * 0.10
+    return base
+
+
 @dataclass
 class UsageInfo:
     """Token usage info from a single LLM call."""
@@ -61,6 +81,11 @@ class UsageInfo:
     cost_usd: float = 0.0
     inference_seconds: float = 0.0
     inference_intervals: list[tuple[float, float]] = field(default_factory=list)
+    # Anthropic prompt-caching breakdown (0 when caching is unused/unsupported).
+    # input_tokens already EXCLUDES these on Anthropic (they are reported
+    # separately by the API); they are tracked here for cache-hit visibility.
+    cache_read_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
 
 
 def _read_image(image_path: Union[str, Path], *, as_base64: bool) -> tuple[Union[str, bytes], str]:
@@ -218,10 +243,15 @@ def call_openai(
     # Set MACU_MANAGER_BASE_URL (e.g. https://api.openai.com/v1) to route
     # call_openai to OpenAI even when OPENAI_BASE_URL is taken by vllm.
     mgr_base_url = os.environ.get("MACU_MANAGER_BASE_URL")
+    # A self-hosted manager (e.g. Qwen on a contended vLLM) can take far longer
+    # than the OpenAI client's 600s default for a long aggregation/replan call,
+    # raising APITimeoutError and failing the whole task. Allow a larger,
+    # env-tunable timeout (default 30 min).
+    mgr_timeout = float(os.environ.get("MACU_MANAGER_TIMEOUT", "1800"))
     if mgr_base_url:
-        client = OpenAI(api_key=api_key or os.environ.get("OPENAI_API_KEY"), base_url=mgr_base_url)
+        client = OpenAI(api_key=api_key or os.environ.get("OPENAI_API_KEY"), base_url=mgr_base_url, timeout=mgr_timeout)
     else:
-        client = OpenAI(api_key=api_key or os.environ.get("OPENAI_API_KEY"))
+        client = OpenAI(api_key=api_key or os.environ.get("OPENAI_API_KEY"), timeout=mgr_timeout)
 
     if user_segments is not None:
         user_content = _segments_to_provider_content(user_segments, provider="openai")
@@ -321,10 +351,23 @@ def call_anthropic(
         else:
             user_content = user_prompt
 
+    # Prompt caching: the manager's system prompt (role instructions + static
+    # MyPCBench persona/app context) is identical across every decompose /
+    # replan / aggregate call, so mark it as an ephemeral cache breakpoint.
+    # Anthropic prefix-matches cached blocks across processes within the 5-min
+    # TTL, so parallel workers sharing the same system prompt all hit the cache.
+    system_blocks = [
+        {
+            "type": "text",
+            "text": system_prompt,
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+
     inference_started_at = time.time()
     response = client.messages.create(
         model=model,
-        system=system_prompt,
+        system=system_blocks,
         messages=[
             {"role": "user", "content": user_content},
         ],
@@ -335,7 +378,9 @@ def call_anthropic(
     usage = response.usage
     input_tokens = usage.input_tokens if usage else 0
     output_tokens = usage.output_tokens if usage else 0
-    cost = compute_cost(model, input_tokens, output_tokens)
+    cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0 if usage else 0
+    cache_creation = getattr(usage, "cache_creation_input_tokens", 0) or 0 if usage else 0
+    cost = compute_cost_cached(model, input_tokens, output_tokens, cache_read, cache_creation)
     inference_seconds = inference_ended_at - inference_started_at
     return response.content[0].text, UsageInfo(
         input_tokens=input_tokens,
@@ -344,6 +389,8 @@ def call_anthropic(
         cost_usd=cost,
         inference_seconds=inference_seconds,
         inference_intervals=[(inference_started_at, inference_ended_at)],
+        cache_read_input_tokens=cache_read,
+        cache_creation_input_tokens=cache_creation,
     )
 
 
@@ -695,6 +742,14 @@ def parse_json_response(response: str) -> dict:
     Returns:
         Parsed JSON as a dict.
     """
+    # Reasoning models (e.g. Qwen via vLLM) can return ``None``/empty content
+    # when the whole budget goes to <think> and nothing is emitted as the final
+    # answer. Surface that as a JSONDecodeError so callers' existing
+    # parse-error retry loops handle it (instead of an AttributeError that
+    # escapes the retry and kills the whole task).
+    if not response or not isinstance(response, str) or not response.strip():
+        raise json.JSONDecodeError("empty or None LLM response", response or "", 0)
+
     text = response.strip()
 
     # Strategy 1: the entire response is already valid JSON.
