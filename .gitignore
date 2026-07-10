@@ -17,3 +17,5 @@ data/
 
 .git.old
 draft/
+slurm-*.out
+slurm-*.err
