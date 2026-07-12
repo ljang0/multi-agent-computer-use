@@ -42,6 +42,14 @@ _RUNTIME_RUNNER = _runtime._RunSingleGraphRunner
 _RUNTIME_RUN_WITH_TASKS_FILE = _runtime._run_with_tasks_file
 
 DEFAULT_TASK_TIMEOUT_SECONDS = 1.5 * 3600
+
+# Defaults for the CUA flags MACU reinjects into each subprocess. Kept out of
+# add_argument() so a value passed after `--` is not shadowed by the default.
+_CUA_FLAG_DEFAULTS = {
+    "sleep_after_execution": 3.0,
+    "max_steps": 60,
+    "post_task_wait_seconds": 60.0,
+}
 INFEASIBLE_VERDICT_PATTERNS = (
     re.compile(r"\binfeasible\b", re.IGNORECASE),
     re.compile(r"\bunfeasible\b", re.IGNORECASE),
@@ -231,9 +239,12 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
     )
 
     # CUA flags that MACU parses itself and reinjects into each subprocess.
-    parser.add_argument("--sleep_after_execution", type=float, default=3.0)
-    parser.add_argument("--max_steps", type=int, default=60)
-    parser.add_argument("--post_task_wait_seconds", type=float, default=60.0)
+    # These default to None so that a value passed after `--` can still be picked
+    # up below (the passthrough only fills attrs that are still None). The real
+    # defaults are applied in _CUA_FLAG_DEFAULTS after that pass.
+    parser.add_argument("--sleep_after_execution", type=float, default=None)
+    parser.add_argument("--max_steps", type=int, default=None)
+    parser.add_argument("--post_task_wait_seconds", type=float, default=None)
     parser.add_argument(
         "--reasoning_effort",
         type=str,
@@ -271,6 +282,11 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
             filtered_cua_args.append(cua_args[i])
             i += 1
     cua_args = filtered_cua_args
+
+    # Applied last, so precedence is: explicit main arg > `--` passthrough > default.
+    for attr, default in _CUA_FLAG_DEFAULTS.items():
+        if getattr(args, attr, None) is None:
+            setattr(args, attr, default)
 
     args.cua_script = str(Path(args.cua_script).resolve())
     args.python = sys.executable

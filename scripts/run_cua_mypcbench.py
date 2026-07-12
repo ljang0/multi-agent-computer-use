@@ -63,8 +63,14 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--model", default="qwen35-vl")
     ap.add_argument("--max-steps", type=int, default=60)
     ap.add_argument("--sleep-after-execution", type=float, default=2.0)
-    ap.add_argument("--task-time-limit", type=float, default=1800.0,
-                    help="Wall-clock seconds for the predict/step loop (after boot).")
+    # The orchestrator builds this subprocess's argv explicitly, so this cannot be
+    # passed through run_macu's `--` passthrough; it is env-configurable instead.
+    # It must scale with --max-steps: a Qwen3.5 GUI step costs ~23s, so the 1800s
+    # default silently truncates any run budgeted past ~75 steps.
+    ap.add_argument("--task-time-limit", type=float,
+                    default=float(os.environ.get("MYPCBENCH_TASK_TIME_LIMIT", 1800.0)),
+                    help="Wall-clock seconds for the predict/step loop (after boot). "
+                         "Defaults to $MYPCBENCH_TASK_TIME_LIMIT, else 1800.")
     ap.add_argument("--qcow2-path", default=DEFAULT_QCOW2, required=DEFAULT_QCOW2 is None,
                     help="Base qcow2 image (or set $MYPCBENCH_QCOW2).")
     ap.add_argument("--screen-width", type=int, default=1280)
