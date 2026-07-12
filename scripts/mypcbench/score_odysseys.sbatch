@@ -29,13 +29,22 @@ JUDGE_MODEL="${JUDGE_MODEL:-gemini-3.1-flash-lite-preview}"
 TASK_SRC="${TASK_SRC:-data/mypcbench/mypcbench_184_odysseys.json}"
 NUM_WORKERS="${NUM_WORKERS:-4}"
 RUBRIC_CONC="${RUBRIC_CONC:-3}"
+# Judge trajectory window. Unset = the judge's own default (100), which is the
+# canonical upstream invocation. MyPCBench single-agent runs cap at 100 steps so
+# the window is a no-op for them, but a MACU merged trajectory (60 steps x N
+# subagents) can exceed it, and only the FIRST 100 steps are judged. Set
+# MAX_STEPS=0 (unlimited) + OUT_NAME to produce a sensitivity re-score without
+# clobbering the canonical one.
+MAX_STEPS="${MAX_STEPS:-}"
+OUT_NAME="${OUT_NAME:-mypcbench_odysseys_eval.json}"
 
-echo "=== odysseys scoring $RUN_DIR (model=$JUDGE_MODEL) ==="
+echo "=== odysseys scoring $RUN_DIR (model=$JUDGE_MODEL, max_steps=${MAX_STEPS:-default/100}) ==="
 python3 evals/odysseys_eval.py \
   --runs-dir "$RUN_DIR" \
   --task-source-json "$TASK_SRC" \
   --model "$JUDGE_MODEL" \
   --num-workers "$NUM_WORKERS" \
   --max-concurrent-rubrics "$RUBRIC_CONC" \
-  --output "$RUN_DIR/mypcbench_odysseys_eval.json"
-echo "scoring done -> $RUN_DIR/mypcbench_odysseys_eval.json"
+  ${MAX_STEPS:+--max-steps "$MAX_STEPS"} \
+  --output "$RUN_DIR/$OUT_NAME"
+echo "scoring done -> $RUN_DIR/$OUT_NAME"
