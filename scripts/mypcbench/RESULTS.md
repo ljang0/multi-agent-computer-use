@@ -23,6 +23,15 @@ per rubric). The judge file is byte-for-byte identical to `upstream/master` — 
 
 Single-agent trajectories never exceed the judge's 100-step window, so canonical = untruncated.
 
+> **These 60-step rows are not a fair baseline, and they were never meant to be 60 steps.**
+> Every single-agent run in this project was *intended* to run at MyPCBench's canonical 100
+> steps; `run_macu.py` silently discarded the `--max_steps 100` we passed (see "The 60-step cap
+> was a bug"). MyPCBench's own published baselines use 100 steps, so these rows are a
+> step-starved single-agent facing a MACU condition that gets 60 steps × N subagents.
+> **Any MACU-vs-single comparison drawn from them overstates MACU.** Genuine 100-step runs now
+> exist (184/184 tasks each, max step 100, zero wall-clock cutoffs) and are **pending scoring**
+> — blocked on a depleted Gemini billing balance, not on compute.
+
 ### Multi-agent (MACU), 60 agent steps **per subagent**
 
 | CUA | manager | canonical | perfect | untruncated | perfect |
@@ -189,11 +198,28 @@ large share of the step budget that failure mode D is currently eating.
    resume logic keys on `run_dir` (`odysseys_eval.py:426-433`) and will skip them. That cost $22
    instead of $163.
 
-2. **No 100-step single-agent baseline exists.** `run_baseline.sbatch:45` sets
-   `MAX_STEPS="${MAX_STEPS:-60}"` and the intended override never took effect, so the `*_s100`
-   run dirs are misnamed — they are 60-step runs (every trajectory tops out at step 61). The
-   public MyPCBench baselines are 100-step, so our single-agent numbers are **not directly
-   comparable** to them and are biased low.
+2. **The 60-step cap was a bug — `run_macu.py` silently dropped `--max_steps` (FIXED).**
+   Every run in this project was launched with `-- --max_steps 100`, and **every run silently
+   used 60.** `parse_args()` forwards CUA flags given after `--`, but only onto attributes still
+   `None` (`if getattr(args, attr) is None`). `--max_steps` carried `default=60`, so it was never
+   `None`, the passthrough value was discarded, *and* it was stripped from `cua_args` too — so it
+   reached the subprocess by neither path. `--sleep_after_execution` and
+   `--post_task_wait_seconds` had the same defect. This is why the `*_s100` run dirs are
+   misnamed: they are 60-step runs (every trajectory tops out at step 61).
+
+   Fixed by moving those three defaults out of `add_argument()` into `_CUA_FLAG_DEFAULTS` and
+   applying them *after* the forwarding loop, giving
+   `explicit main arg > "--" passthrough > default`. A second cap sat behind it: a hard 30-min
+   per-task wall clock in `run_cua_mypcbench.py` that could not be reached via `--` at all (the
+   orchestrator builds subprocess argv explicitly, `utils/macu_runtime.py:264-275`). At ~23s per
+   Qwen3.5 GUI step, 1800s silently truncates anything budgeted past ~75 steps; it is now
+   `$MYPCBENCH_TASK_TIME_LIMIT` (default unchanged).
+
+   Both fixes verified in the real 100-step runs: **max `step_num` = 100 (was 61), median 97
+   (qwen35) / 73 (qwen36), 0 wall-clock cutoffs (was 39).**
+
+   *Lesson for reading this file:* the 60-step single-agent rows are an artifact of this bug, not
+   a design choice. The published MyPCBench baselines are 100-step.
 
 3. **Step-budget confound in multi-vs-single.** Each subagent gets its own 60 steps and there are
    3.7–5.9 subagents per task, so a multi-agent cell commands ~4–6× the total step budget of a
@@ -223,12 +249,39 @@ large share of the step budget that failure mode D is currently eating.
 7. Subgroup splits (e.g. "tasks Opus left alone") sit inside the noise band and are selection-
    biased by the manager's own behavior. Not interpretable; do not quote them.
 
+8. **A depleted Gemini balance fails exactly like a rate limit — silently, as all-zeros.** The
+   first attempt to score the 100-step qwen36 baseline returned
+   `429 RESOURCE_EXHAUSTED … "Your prepayment credits are depleted"` on **all 1191 rubrics**. The
+   SLURM job exited `COMPLETED` and the summary reported `errored_tasks: 0`, because of the same
+   catch-and-score-0 path as issue 1 — so the run presents as a legitimate **0.000**. Lowering
+   concurrency does not help; this one is billing, not quota.
+
+   The file is quarantined as `*.CREDITS_DEPLETED.json` rather than deleted, because leaving it
+   in place is **actively destructive**: the judge's resume logic keeps any task with non-empty
+   `rubric_scores` and no `error` key, and these had all 1191 scores populated with zeros — a
+   resume would skip all 184 tasks and freeze the zeros in permanently. Verify every scoring run
+   with the snippet in issue 1 before believing a number, and check the *reasoning strings*, not
+   `errored_tasks`.
+
+9. **Bash-only steps are not recorded in `traj.jsonl`.** When the agent returns no GUI action,
+   `run_cua_mypcbench.py:304-331` re-predicts and `continue`s **without writing a trajectory
+   row** (the path exists so a bash tool call can stage its result for the next turn). Normally
+   invisible — the CUA drives shell commands through a GUI terminal, which does produce actions.
+   But `long_horizon-f049` (qwen35, 100-step) degenerated into emitting
+   `pyautogui.click(on='https://localhost:3001')` *inside* a `<function=bash>` block for 99
+   straight steps, so it ran to completion and wrote **zero rows**. It scores 0, which is
+   substantively right — the agent never took a valid action — but the empty trajectory
+   overstates the case, and a task that used bash productively would be under-credited. 1/184
+   tasks, reproduced identically on both attempts (deterministic, not transient).
+
 ## Recommended next steps
 
-1. **Re-run single-agent at the actual 100 steps** — removes confound 2, shrinks confound 3, and
-   makes the numbers comparable to the published MyPCBench baselines. This is the biggest
-   remaining hole: the headline architecture result (+0.19 … +0.28) is currently confounded with
-   a 4–6× step-budget advantage.
+1. ~~**Re-run single-agent at the actual 100 steps**~~ — **done**; both runs complete and audited
+   (184/184 tasks each, max step 100, 0 wall-clock cutoffs), **pending scoring** on a depleted
+   Gemini balance. This is the number that decides whether the headline architecture result
+   (+0.19 … +0.28) survives, since it is currently confounded with a 4–6× step-budget advantage.
+   Note qwen35 still hits the cap on 49% of tasks even at 100 steps, so the confound is narrowed,
+   not eliminated.
 2. **A second same-config repeat** would turn the single-pair noise floor into a real estimate.
    Everything in the significance table is measured against one accidental replicate.
 3. **Get the CUA to use the `bash` tool.** Failure mode D (ran out of steps) is the largest single
