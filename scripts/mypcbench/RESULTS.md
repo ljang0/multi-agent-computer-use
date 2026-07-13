@@ -13,24 +13,74 @@ per rubric). The judge file is byte-for-byte identical to `upstream/master` — 
 
 ## Headline numbers
 
-### Single-agent (`--no-manager`), 60 agent steps
+### Single-agent (`--no-manager`), **100 steps** — the fair baseline
 
-| CUA | rubric score | perfect-task rate |
+| CUA | rubric score | perfect-task rate | hits the 100-step cap |
+|---|---|---|---|
+| Qwen3.5-35B-A3B | 0.344 | 6.5% | 47% of tasks |
+| Qwen3.6-27B | 0.477 | 16.8% | 18% of tasks |
+
+100 steps is MyPCBench's canonical budget and what its published baselines use. Scored with
+`--max-steps 0` (unlimited): the merged `final_traj` reaches `step_num` **101** on 82/184
+(Qwen3.5) and 26/184 (Qwen3.6) tasks, so the judge's default 100-step window would drop the
+**final row** — the closing action and `DONE` response, which is what most rubrics grade.
+
+### Single-agent at 60 steps (superseded — kept for the step-response result)
+
+| CUA | rubric score | perfect |
 |---|---|---|
-| Qwen3.5-35B-A3B | 0.360 | 9.8% |
-| Qwen3.5-35B-A3B *(repeat, same config)* | 0.313 | 7.1% |
-| Qwen3.6-27B | 0.419 | 14.7% |
+| Qwen3.5 | 0.360 | 9.8% |
+| Qwen3.5 *(repeat, same config)* | 0.313 | 7.1% |
+| Qwen3.6 | 0.419 | 14.7% |
 
-Single-agent trajectories never exceed the judge's 100-step window, so canonical = untruncated.
+These were *intended* to be 100-step runs; `run_macu.py` silently discarded the `--max_steps 100`
+we passed (see issue 2). The accident is informative — see "More steps do not fix a stuck agent".
 
-> **These 60-step rows are not a fair baseline, and they were never meant to be 60 steps.**
-> Every single-agent run in this project was *intended* to run at MyPCBench's canonical 100
-> steps; `run_macu.py` silently discarded the `--max_steps 100` we passed (see "The 60-step cap
-> was a bug"). MyPCBench's own published baselines use 100 steps, so these rows are a
-> step-starved single-agent facing a MACU condition that gets 60 steps × N subagents.
-> **Any MACU-vs-single comparison drawn from them overstates MACU.** Genuine 100-step runs now
-> exist (184/184 tasks each, max step 100, zero wall-clock cutoffs) and are **pending scoring**
-> — blocked on a depleted Gemini billing balance, not on compute.
+### Multi-agent (MACU), 60 agent steps **per subagent**
+
+| CUA | manager | canonical | perfect | untruncated | perfect |
+|---|---|---|---|---|---|
+| Qwen3.5 | Opus-4.6 | 0.421 | 14.1% | 0.576 | 24.5% |
+| Qwen3.5 | Qwen (self) | 0.516 | 17.9% | 0.635 | 20.6% |
+| Qwen3.6 | Opus-4.6 | 0.486 | 23.4% | 0.629 | 28.3% |
+| Qwen3.6 | Qwen (self) | 0.482 | 15.2% | 0.605 | 21.7% |
+
+## Does MACU beat a fair single agent? For Qwen3.5 yes; for Qwen3.6 it depends on the judge.
+
+Paired bootstrap (10k, seed 0) against the **100-step** single-agent baseline. The two columns
+bracket the answer, because neither is confound-free (issue 4): *canonical* truncates MACU's
+merged trajectory at 100 steps while the single agent is judged whole (biased **against** MACU);
+*untruncated* gives MACU 2–5× more judged trajectory than the single agent (biased **for** MACU).
+
+| CUA | manager | MACU canonical − single | MACU untruncated − single | verdict |
+|---|---|---|---|---|
+| Qwen3.5 | Opus | **+0.077** [+0.021, +0.133] SIG | **+0.232** [+0.169, +0.294] SIG | **robust win** |
+| Qwen3.5 | Qwen | **+0.172** [+0.116, +0.228] SIG | **+0.291** [+0.234, +0.348] SIG | **robust win** |
+| Qwen3.6 | Opus | +0.009 [−0.045, +0.062] **ns** | +0.152 [+0.093, +0.208] SIG | **not robust** |
+| Qwen3.6 | Qwen | +0.005 [−0.046, +0.055] **ns** | +0.128 [+0.073, +0.184] SIG | **not robust** |
+
+For **Qwen3.5** the bracket sits entirely above zero: MACU wins no matter which window you judge
+on. For **Qwen3.6** the bracket straddles zero — under canonical judging a fair 100-step single
+agent (0.477) matches MACU (0.486 / 0.482) outright. **The stronger the CUA, the less the
+manager buys.** With only two CUAs this is a trend, not a law, but it is the single most
+decision-relevant number here: MACU's value is concentrated where the base agent is weak.
+
+### More steps do not fix a stuck agent
+
+| CUA | 60 → 100 steps | |
+|---|---|---|
+| Qwen3.5 | +0.031 [−0.014, +0.077] / −0.016 [−0.064, +0.032] vs the two 60-step replicates | **ns** |
+| Qwen3.6 | +0.059 [+0.014, +0.103] | SIG (barely — noise floor is 0.047) |
+
+Qwen3.5 hits the 100-step cap on **47%** of tasks and still gains nothing from the extra 40
+steps: it is not step-starved, it is **stuck** — the extra budget is spent flailing. This is why
+the step-budget confound turned out not to explain MACU's advantage, and it is consistent with
+the failure taxonomy below (the dominant single-agent modes are *wrong/incomplete data* and
+*never reached the app*, not productive work cut short). Qwen3.6, which hits the cap on only 18%
+of tasks, does convert extra steps into score — but only just past the noise floor.
+
+Public MyPCBench reference (single-agent, 100 steps, binary rubrics):
+`qwen3.5-35b-a3b-cua_bash` = 0.425 / 7.6%. Our 100-step Qwen3.5 single agent scores 0.344.
 
 ### Multi-agent (MACU), 60 agent steps **per subagent**
 
@@ -44,7 +94,7 @@ Single-agent trajectories never exceed the judge's 100-step window, so canonical
 Public MyPCBench reference (single-agent, 100 steps, binary rubrics):
 `qwen3.5-35b-a3b-cua_bash` = 0.425 / 7.6%.
 
-## Significance — nothing here beats the noise floor
+## Significance — the manager buys nothing; the architecture buys something, unevenly
 
 Two of the single-agent runs turned out to be the *same configuration* run twice, which gives a
 **measured run-to-run noise floor**:
@@ -56,17 +106,18 @@ Two of the single-agent runs turned out to be the *same configuration* run twice
 | manager: Opus − Qwen, Qwen3.5 CUA (untruncated) | −0.059 | [−0.114, −0.003] |
 | manager: Opus − Qwen, Qwen3.6 CUA (canonical) | +0.004 | [−0.042, +0.052] |
 | manager: Opus − Qwen, Qwen3.6 CUA (untruncated) | +0.024 | [−0.024, +0.070] |
-| architecture: MACU − single, all 4 cells (untruncated) | +0.187 … +0.275 | all significant |
+| architecture: MACU − single **(100-step, fair)** | see the bracket table above | Qwen3.5 SIG; Qwen3.6 window-dependent |
 
 **The manager effect changes sign between CUAs** (−0.059 on Qwen3.5, +0.024 on Qwen3.6) and is
 the size of a rerun. There is no consistent manager benefit anywhere; on Qwen3.5 there is a
-consistent manager *penalty*, reproduced under both judge windows.
+consistent manager *penalty*, reproduced under both judge windows. A $125 Opus manager does not
+beat a $0 self-hosted Qwen manager.
 
-The **architecture** effect is the one robust result: MACU beats single-agent by +0.19 to +0.28
-in all four cells, 4–6× the noise floor. But see confound 3 — multi-agent also commands 4–6× the
-total step budget, so this is not a clean measure of decomposition. (The comparison itself is
-valid: single-agent trajectories never exceed step 61, so their canonical and untruncated scores
-are identical.)
+The **architecture** effect is real but not uniform. Against the fair 100-step baseline it is a
+robust +0.08 … +0.29 on Qwen3.5 (significant under both judge windows) but only +0.01 … +0.15 on
+Qwen3.6, where canonical judging makes it vanish. Earlier drafts of this file reported a flat
+"+0.19 … +0.28 in all four cells" — that was measured against the **60-step** single agent and
+overstated the result; it is superseded.
 
 The deeper problem is that **the benchmark is barely reproducible against itself**:
 
@@ -274,17 +325,29 @@ large share of the step budget that failure mode D is currently eating.
    overstates the case, and a task that used bash productively would be under-credited. 1/184
    tasks, reproduced identically on both attempts (deterministic, not transient).
 
+10. **A 100-step run does not fit the judge's 100-step window.** The merged `final_traj` is
+    1-indexed and carries a trailing row, so a `--max-steps 100` agent run reaches `step_num`
+    **101** — on 82/184 (Qwen3.5) and 26/184 (Qwen3.6) tasks. The judge keeps rows with
+    `step_num <= max_steps` (`odysseys_eval.py:180`), so its *default* would silently drop the
+    **final row**: the closing action and the `DONE` response, i.e. exactly where the deliverable
+    is. The 100-step baselines are therefore scored with `--max-steps 0` (unlimited). Anyone
+    re-scoring them with the default will get a quietly-deflated number.
+
 ## Recommended next steps
 
-1. ~~**Re-run single-agent at the actual 100 steps**~~ — **done**; both runs complete and audited
-   (184/184 tasks each, max step 100, 0 wall-clock cutoffs), **pending scoring** on a depleted
-   Gemini balance. This is the number that decides whether the headline architecture result
-   (+0.19 … +0.28) survives, since it is currently confounded with a 4–6× step-budget advantage.
-   Note qwen35 still hits the cap on 49% of tasks even at 100 steps, so the confound is narrowed,
-   not eliminated.
-2. **A second same-config repeat** would turn the single-pair noise floor into a real estimate.
+1. ~~**Re-run single-agent at the actual 100 steps**~~ — **done and scored** (184/184 tasks,
+   1191/1191 rubrics, 0 judge errors per cell). Result: the step-budget confound does **not**
+   explain MACU's advantage — Qwen3.5 gains nothing from 60→100 steps. MACU's win is robust for
+   Qwen3.5 and **not robust for Qwen3.6**. See the headline tables.
+2. **Add a third CUA.** The one finding with real leverage — "the stronger the CUA, the less the
+   manager buys" — rests on two models. A third (ideally a stronger one) would either confirm
+   that MACU's value shrinks toward zero as the base agent improves, or kill the trend.
+3. **Give MACU and single-agent equal *total* step budgets.** MACU still commands 60 × N steps
+   against the single agent's 100. What is now ruled out is that the single agent was losing for
+   lack of room to work — but an iso-compute comparison is still the cleaner experiment.
+4. **A second same-config repeat** would turn the single-pair noise floor into a real estimate.
    Everything in the significance table is measured against one accidental replicate.
-3. **Get the CUA to use the `bash` tool.** Failure mode D (ran out of steps) is the largest single
+5. **Get the CUA to use the `bash` tool.** Failure mode D (ran out of steps) is the largest single
    bucket, and the agent currently spends ~3 steps per shell command driving a GUI terminal.
 
 ## Reproducing the scores
@@ -301,6 +364,15 @@ RUN_DIR=/data/user_data/ljang/macu-runs/mypcbench_184_macu_qwen35_qwenmgr \
   MAX_STEPS=0 OUT_NAME=mypcbench_odysseys_eval_untruncated.json \
   NUM_WORKERS=2 RUBRIC_CONC=2 \
   sbatch scripts/mypcbench/score_odysseys.sbatch
+
+# 100-step single-agent baselines. MAX_STEPS=0 is REQUIRED, not a sensitivity check:
+# final_traj reaches step_num 101, so the default window drops the last row (issue 10).
+RUN_DIR=/data/user_data/ljang/macu-runs/mypcbench_184_single_qwen35_100steps \
+  MAX_STEPS=0 OUT_NAME=mypcbench_odysseys_eval_untruncated.json \
+  NUM_WORKERS=2 RUBRIC_CONC=2 \
+  sbatch scripts/mypcbench/score_odysseys.sbatch
 ```
 
-Judge spend: ~$137 canonical + ~$163 untruncated (first, contaminated pass) + ~$22 repair.
+Judge spend: ~$137 canonical + ~$163 untruncated (first, contaminated pass) + ~$22 repair
++ ~$56 for the two 100-step baselines ($30.29 Qwen3.5 + $25.68 Qwen3.6 — untruncated scoring of
+longer trajectories costs more per cell).
