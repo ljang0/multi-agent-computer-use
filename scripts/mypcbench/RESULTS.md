@@ -11,6 +11,32 @@ per rubric). The judge file is byte-for-byte identical to `upstream/master` — 
 > with the same canonical judge at lower concurrency. See "Judge quota contamination" for what
 > went wrong and how to avoid it.
 
+> ## ⚠ The architecture effect below is OVERSTATED and pending a re-run
+>
+> `--max-subtask-timeout` (`run_macu.py`, default **3600s**) sits between the two caps the
+> sbatch wrappers derived, and it is the binding one: the orchestrator `terminate()`s the CUA
+> subprocess, so nothing appears in the subprocess's own log and the run reports success.
+>
+> Measured in the exact run dirs reported here:
+>
+> | cell | cut off by the 3600s cap before spending its step budget |
+> |---|---|
+> | single Qwen3.5 (100-step) | **19%** (35/182), median stop at step **67** of 100 |
+> | single Qwen3.6 (100-step) | **19%** (35/184), median stop at step **73** of 100 |
+> | every MACU cell | **0%** — its subagents run 60 steps (~1380s), far under the cap |
+>
+> So the cap truncated **only the single-agent baseline** — the denominator of every
+> architecture comparison. The single-agent numbers (0.344 / 0.477) are biased **low**, and the
+> MACU − single deltas are biased **high** by an unmeasured amount. This also plausibly explains
+> why our 100-step Qwen3.5 single agent (0.344) undershoots the public reference (0.425).
+>
+> **The manager comparison (Opus vs Qwen) is unaffected** — both arms are MACU cells, neither was
+> truncated, and the comparison is within-architecture.
+>
+> Fixed in the wrappers (`--max-subtask-timeout` is now passed and the three-cap ordering is
+> documented). The single-agent cells must be re-run and re-scored before the architecture
+> numbers can be trusted.
+
 ## Headline numbers — untruncated judge
 
 **Headline = `--max-steps 0` (untruncated).** It is the only window that judges every cell's
