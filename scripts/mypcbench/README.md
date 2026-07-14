@@ -43,18 +43,25 @@ screenshots). The MyPCBench `cua_bash` baseline used `qwen3.5-35b-a3b`.
 set -a && source .env && set +a   # your .env: GEMINI_API_KEY, ANTHROPIC_API_KEY
 export OPENAI_BASE_URL=http://<gpu-node>:8000/v1
 
-# (a) Single-agent baseline (no manager)
+# The CUA subprocess has its own wall clock that must scale with --max_steps
+# (~23s per Qwen3.5 GUI step); its 1800s default silently truncates any run
+# budgeted past ~75 steps. The sbatch wrappers derive this for you.
+export MYPCBENCH_TASK_TIME_LIMIT=4800
+
+# (a) Single-agent baseline (no manager). 100 steps = MyPCBench's canonical budget.
 python run_macu.py data/mypcbench/mypcbench_184.json \
   --result-dir runs/mypcbench_184_single_qwen \
   --no-manager --cua-provider qwen --max-parallelism 3 \
-  -- --model Qwen/Qwen3.5-35B-A3B --max_steps 60
+  --max-task-timeout 6600 \
+  -- --model Qwen/Qwen3.5-35B-A3B --max_steps 100
 
-# (b) Full MACU multi-agent
+# (b) Full MACU multi-agent (100 steps *per subagent*)
 python run_macu.py data/mypcbench/mypcbench_184.json \
   --result-dir runs/mypcbench_184_macu_qwen \
   --manager-provider anthropic --manager-model claude-opus-4-6 \
   --cua-provider qwen --max-parallelism 3 \
-  -- --model Qwen/Qwen3.5-35B-A3B --max_steps 60
+  --max-task-timeout 6600 \
+  -- --model Qwen/Qwen3.5-35B-A3B --max_steps 100
 ```
 
 Score both with the canonical judge in **step 4** (do not use `run_eval.py` for
@@ -74,12 +81,33 @@ once against the whole trajectory (all screenshots), defaults to
 ```bash
 set -a && source .env && set +a   # your .env: GEMINI_API_KEY, ANTHROPIC_API_KEY
 RUN_DIR=runs/mypcbench_184_macu_qwen sbatch scripts/mypcbench/score_odysseys.sbatch
-# or directly:
+# or directly (--max-steps 0 = judge the WHOLE trajectory; see the warning below):
 python evals/odysseys_eval.py --runs-dir runs/mypcbench_184_macu_qwen \
   --task-source-json data/mypcbench/mypcbench_184_odysseys.json \
-  --model gemini-3.1-flash-lite-preview \
-  --output runs/mypcbench_184_macu_qwen/mypcbench_odysseys_eval.json
+  --model gemini-3.1-flash-lite-preview --max-steps 0 \
+  --output runs/mypcbench_184_macu_qwen/mypcbench_odysseys_eval_untruncated.json
 ```
+
+> **Two judge hazards. Both fail silently, and both have produced wrong numbers here.**
+>
+> **1. `--max-steps` truncates from the front.** The judge keeps rows with
+> `step_num <= max_steps`, so its default of `100` shows the judge only the *first*
+> 100 steps — never the end, where the deliverable is. A MACU merged trajectory is
+> `max_steps × N subagents` (mean 113–130), so much of it goes unjudged; and even a
+> 100-step single-agent run reaches `step_num` **101**, so the default drops its final
+> row. `score_odysseys.sbatch` therefore defaults to `MAX_STEPS=0` (unlimited). Pass
+> `MAX_STEPS=100 OUT_NAME=...` to reproduce the judge's own default as a sensitivity check.
+>
+> **2. Any per-rubric exception becomes a score of 0.** A rate limit, a depleted API
+> balance, a transport error — `odysseys_eval.py` catches it and records a *failed
+> rubric*, with no retry. The summary counts errored **tasks**, not rubrics, so it
+> reports `errored_tasks: 0` and the job exits `COMPLETED` even when every rubric
+> failed. `score_odysseys.sbatch` runs a verification pass and **exits non-zero** if any
+> rubric errored — never trust the summary alone. If a run is contaminated, **rename the
+> output file** before re-scoring: the judge's resume logic keys on `run_dir` and will
+> otherwise skip tasks whose `rubric_scores` are populated with those zeros. Score cells
+> **sequentially at low concurrency** (`NUM_WORKERS=2 RUBRIC_CONC=2`) — they share one
+> API quota.
 
 Writes `mypcbench_odysseys_eval.json` (`summary.average_rubric_score`,
 `perfect_task_rate`, `by_level`, `total_cost_usd`). Resumable — re-running skips

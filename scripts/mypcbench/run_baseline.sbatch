@@ -42,8 +42,18 @@ MODE="${MODE:-single}"
 TASKS_FILE="${TASKS_FILE:-data/mypcbench/mypcbench_184.json}"
 RESULT_DIR="${RESULT_DIR:-runs/mypcbench_184_${MODE}_qwen}"
 MODEL="${MODEL:-Qwen/Qwen3.5-35B-A3B}"
-MAX_STEPS="${MAX_STEPS:-60}"
+# 100 = MyPCBench's canonical per-task step budget (what its published baselines use).
+MAX_STEPS="${MAX_STEPS:-100}"
 MAX_PAR="${MAX_PAR:-2}"           # concurrent subagent VMs per worker (core-bound)
+# The CUA subprocess's wall clock must scale with MAX_STEPS or it truncates the run
+# before the step budget is spent: a Qwen3.5 GUI step costs ~23s, so 100 steps needs
+# ~40min of headroom, well past run_cua_mypcbench.py's 1800s default. Derived here
+# (~42s/step + 10min boot/slack) unless the caller pins it explicitly.
+export MYPCBENCH_TASK_TIME_LIMIT="${MYPCBENCH_TASK_TIME_LIMIT:-$(( MAX_STEPS * 42 + 600 ))}"
+# run_macu's own per-task cap sits ABOVE the subprocess wall clock and must not undercut
+# it, or tasks are killed mid-run (its 5400s default does exactly that at 100 steps under
+# vLLM contention). Give the orchestrator headroom over the subprocess limit.
+MAX_TASK_TIMEOUT="${MAX_TASK_TIMEOUT:-$(( MYPCBENCH_TASK_TIME_LIMIT + 1800 ))}"
 MANAGER_PROVIDER="${MANAGER_PROVIDER:-anthropic}"
 MANAGER_MODEL="${MANAGER_MODEL:-claude-opus-4-6}"
 QCOW2="${MYPCBENCH_QCOW2:?set MYPCBENCH_QCOW2 to the base qcow2 image}"
@@ -81,6 +91,7 @@ COMMON=( "$TASKS_FILE"
   --result-dir "$RESULT_DIR"
   --cua-provider qwen
   --max-parallelism "$MAX_PAR"
+  --max-task-timeout "$MAX_TASK_TIMEOUT"
   --mypcbench-agent-type qwen_cuabash
   --mypcbench-qcow2 "$QCOW2" )
 

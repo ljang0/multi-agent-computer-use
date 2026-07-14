@@ -336,22 +336,22 @@ large share of the step budget that failure mode D is currently eating.
 ## Reproducing the scores
 
 ```bash
-# canonical (headline)
-RUN_DIR=/data/user_data/ljang/macu-runs/mypcbench_184_macu_qwen35_qwenmgr \
+RUNS=<wherever your run dirs live>   # e.g. runs/ , or scratch on a cluster
+
+# Headline (untruncated). This is score_odysseys.sbatch's default: MAX_STEPS=0,
+# OUT_NAME=mypcbench_odysseys_eval_untruncated.json.
+# Score cells SEQUENTIALLY at low concurrency -- they share one Gemini quota, and the
+# judge turns a 429 into a silently-failed rubric scored 0 (issue 1). The wrapper
+# verifies this after scoring and exits non-zero if any rubric errored.
+RUN_DIR=$RUNS/mypcbench_184_macu_qwen35_qwenmgr NUM_WORKERS=2 RUBRIC_CONC=2 \
   sbatch scripts/mypcbench/score_odysseys.sbatch
 
-# untruncated (sensitivity)
-# Run cells SEQUENTIALLY at low concurrency -- all cells share one Gemini quota, and the
-# judge turns a 429 into a silently-failed rubric. See issue 1.
-RUN_DIR=/data/user_data/ljang/macu-runs/mypcbench_184_macu_qwen35_qwenmgr \
-  MAX_STEPS=0 OUT_NAME=mypcbench_odysseys_eval_untruncated.json \
-  NUM_WORKERS=2 RUBRIC_CONC=2 \
+RUN_DIR=$RUNS/mypcbench_184_single_qwen35_100steps NUM_WORKERS=2 RUBRIC_CONC=2 \
   sbatch scripts/mypcbench/score_odysseys.sbatch
 
-# 100-step single-agent baselines. MAX_STEPS=0 is REQUIRED, not a sensitivity check:
-# final_traj reaches step_num 101, so the default window drops the last row (issue 10).
-RUN_DIR=/data/user_data/ljang/macu-runs/mypcbench_184_single_qwen35_100steps \
-  MAX_STEPS=0 OUT_NAME=mypcbench_odysseys_eval_untruncated.json \
+# Sensitivity: reproduce the judge's own default 100-step window (issues 4 and 10).
+RUN_DIR=$RUNS/mypcbench_184_macu_qwen35_qwenmgr \
+  MAX_STEPS=100 OUT_NAME=mypcbench_odysseys_eval.json \
   NUM_WORKERS=2 RUBRIC_CONC=2 \
   sbatch scripts/mypcbench/score_odysseys.sbatch
 ```

@@ -34,9 +34,13 @@ MODE="${MODE:-multi}"
 TASKS_FILE="${TASKS_FILE:-data/mypcbench/mypcbench_184.json}"
 RESULT_DIR="${RESULT_DIR:?set RESULT_DIR}"
 MODEL="${MODEL:-Qwen/Qwen3.5-35B-A3B}"
-MAX_STEPS="${MAX_STEPS:-60}"
+MAX_STEPS="${MAX_STEPS:-100}"                 # MyPCBench's canonical step budget
 MAX_PAR="${MAX_PAR:-4}"                       # RAISED: 4 concurrent subagent VMs
 MAX_TASK_TIMEOUT="${MAX_TASK_TIMEOUT:-10800}" # RAISED: 3h per-task wall-clock cap
+# The CUA subprocess's own wall clock must scale with MAX_STEPS (~23s/GUI step for
+# Qwen3.5) or it truncates the run before the step budget is spent; its 1800s default
+# silently caps anything past ~75 steps. Must stay under MAX_TASK_TIMEOUT.
+export MYPCBENCH_TASK_TIME_LIMIT="${MYPCBENCH_TASK_TIME_LIMIT:-$(( MAX_STEPS * 42 + 600 ))}"
 MANAGER_PROVIDER="${MANAGER_PROVIDER:-anthropic}"
 MANAGER_MODEL="${MANAGER_MODEL:-claude-opus-4-6}"
 # Base VM image — required; must match the rest of the result set.
