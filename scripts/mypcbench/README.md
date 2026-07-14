@@ -51,6 +51,8 @@ screenshots). The MyPCBench `cua_bash` baseline used `qwen3.5-35b-a3b`.
 ```bash
 set -a && source .env && set +a   # your .env: GEMINI_API_KEY, ANTHROPIC_API_KEY
 export OPENAI_BASE_URL=http://<gpu-node>:8000/v1
+export MYPCBENCH_HARNESS=<MyPCBench>/agent-harness   # required
+export MYPCBENCH_QCOW2=<path>/mypcbench.qcow2        # required
 
 # The CUA subprocess has its own wall clock, and it must scale with --max_steps
 # (~23s per Qwen3.5 GUI step) or it truncates the run before the step budget is
@@ -62,7 +64,7 @@ MYPCBENCH_TASK_TIME_LIMIT=4800 \
 python run_macu.py data/mypcbench/mypcbench_184.json \
   --result-dir runs/mypcbench_184_single_qwen \
   --no-manager --cua-provider qwen --max-parallelism 3 \
-  --max-task-timeout 6600 \
+  --max-task-timeout 6600 --max-subtask-timeout 6600 \
   -- --model Qwen/Qwen3.5-35B-A3B --max_steps 100
 
 # (b) Full MACU multi-agent. --max_steps is PER SUBAGENT, and MACU runs N of them,
@@ -73,12 +75,26 @@ python run_macu.py data/mypcbench/mypcbench_184.json \
   --result-dir runs/mypcbench_184_macu_qwen \
   --manager-provider anthropic --manager-model claude-opus-4-6 \
   --cua-provider qwen --max-parallelism 3 \
-  --max-task-timeout 4920 \
+  --max-task-timeout 4920 --max-subtask-timeout 4920 \
   -- --model Qwen/Qwen3.5-35B-A3B --max_steps 60
 ```
 
 The `run_baseline.sbatch` wrapper applies these two defaults for you
 (`MODE=single` → 100, `MODE=multi` → 60/subagent) and derives the wall clocks.
+
+> **Three timeouts stack, and the smallest one wins.** Get the order wrong and agents
+> are killed mid-task while the run still reports success:
+>
+> | cap | default | what it kills |
+> |---|---|---|
+> | `$MYPCBENCH_TASK_TIME_LIMIT` | 1800s | the CUA subprocess's own step loop |
+> | `--max-subtask-timeout` | **3600s** | the orchestrator `terminate()`s the subagent |
+> | `--max-task-timeout` | 5400s | the orchestrator abandons the whole task |
+>
+> They must be ordered `TASK_TIME_LIMIT < max-subtask-timeout <= max-task-timeout`. At
+> 100 steps (~23s/step) a subagent needs ~4800s, so **both** orchestrator caps must be
+> raised — the 3600s `--max-subtask-timeout` is the easy one to miss, and it truncates
+> silently: the subprocess is SIGTERM'd, so nothing appears in its own log.
 
 Score both with the canonical judge in **step 4** (do not use `run_eval.py` for
 reported numbers). On SLURM, run a fleet of shared-result-dir workers instead of
@@ -125,7 +141,7 @@ python evals/odysseys_eval.py --runs-dir runs/mypcbench_184_macu_qwen \
 > **sequentially at low concurrency** (`NUM_WORKERS=2 RUBRIC_CONC=2`) — they share one
 > API quota.
 
-Writes `mypcbench_odysseys_eval.json` (`summary.average_rubric_score`,
+Writes `mypcbench_odysseys_eval_untruncated.json` (`summary.average_rubric_score`,
 `perfect_task_rate`, `by_level`, `total_cost_usd`). Resumable — re-running skips
 already-scored tasks. Note `average_rubric_score` here is the **unweighted** mean
 of binary per-rubric outcomes (rubric `weight`s are ignored by this judge; the
@@ -148,8 +164,13 @@ keep it only for per-step diagnostics. It defaults to `gemini-3.1-flash-lite`.
 Validate env boot + runner I/O with the dummy agent (returns DONE immediately):
 
 ```bash
+export MYPCBENCH_HARNESS=<MyPCBench>/agent-harness
+export MYPCBENCH_QCOW2=<path>/mypcbench.qcow2
+# a one-item task file (any task from the 184-task set)
+python -c "import json;t=json.load(open('data/mypcbench/mypcbench_184.json'));json.dump(t[0],open('/tmp/one.json','w'))"
+
 python scripts/run_cua_mypcbench.py \
-  --task-json <one-item task.json> --result-dir /tmp/smoke \
+  --task-json /tmp/one.json --result-dir /tmp/smoke \
   --agent-type dummy --model dummy --max-steps 2 --container-name macu-smoke
 ```
 

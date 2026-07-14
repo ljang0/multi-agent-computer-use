@@ -73,17 +73,6 @@ QCOW2="${MYPCBENCH_QCOW2:?set MYPCBENCH_QCOW2 to the base qcow2 image}"
 # run_macu reads $MYPCBENCH_HARNESS as the --mypcbench-harness default; require it.
 : "${MYPCBENCH_HARNESS:?set MYPCBENCH_HARNESS to the MyPCBench agent-harness checkout}"
 
-# When the manager itself runs on a local vLLM (MANAGER_PROVIDER=openai), it needs
-# an endpoint distinct from (or same as) the subagent's OPENAI_BASE_URL. MACU's
-# call_openai honors MACU_MANAGER_BASE_URL for manager calls; default it to the
-# subagent endpoint so an all-Qwen run (manager+subagents on one server) just works.
-if [ "$MANAGER_PROVIDER" = "openai" ]; then
-  export MACU_MANAGER_BASE_URL="${MACU_MANAGER_BASE_URL:-$OPENAI_BASE_URL}"
-  # A self-hosted manager on a contended vLLM can exceed the OpenAI client's 600s
-  # default on a long aggregate/replan call, which fails the whole task.
-  export MACU_MANAGER_TIMEOUT="${MACU_MANAGER_TIMEOUT:-1800}"
-fi
-
 # Credentials (Anthropic for the manager; OpenAI key is a dummy for local vLLM).
 # Configurable, no hardcoding:
 #   $MYPCBENCH_ENV     .env with API keys                 (default: $REPO/.env)
@@ -91,6 +80,18 @@ fi
 ENV_FILE="${MYPCBENCH_ENV:-$REPO/.env}"
 set -a; [ -f "$ENV_FILE" ] && source "$ENV_FILE"; set +a
 export OPENAI_BASE_URL="${OPENAI_BASE_URL:?set OPENAI_BASE_URL to the vLLM endpoint}"
+
+# When the manager itself runs on a local vLLM (MANAGER_PROVIDER=openai), it needs an
+# endpoint distinct from (or same as) the subagent's OPENAI_BASE_URL. MACU's call_openai
+# honors MACU_MANAGER_BASE_URL for manager calls; default it to the subagent endpoint so
+# an all-Qwen run (manager+subagents on one server) just works. Must come AFTER the
+# OPENAI_BASE_URL default above, or `set -u` aborts when it arrives via the .env.
+if [ "$MANAGER_PROVIDER" = "openai" ]; then
+  export MACU_MANAGER_BASE_URL="${MACU_MANAGER_BASE_URL:-$OPENAI_BASE_URL}"
+  # A self-hosted manager on a contended vLLM can exceed the OpenAI client's 600s
+  # default on a long aggregate/replan call, which fails the whole task.
+  export MACU_MANAGER_TIMEOUT="${MACU_MANAGER_TIMEOUT:-1800}"
+fi
 
 # Image firmware env (env.sh exports MYPCBENCH_OVMF_CODE/VARS/QCOW2 matched to the
 # image; MYPCBENCH_QEMU_EXTRACTED lets env.py's OVMF auto-discovery fall back to an
@@ -108,6 +109,7 @@ COMMON=( "$TASKS_FILE"
   --cua-provider qwen
   --max-parallelism "$MAX_PAR"
   --max-task-timeout "$MAX_TASK_TIMEOUT"
+  --max-subtask-timeout "$MAX_TASK_TIMEOUT"
   --mypcbench-agent-type qwen_cuabash
   --mypcbench-qcow2 "$QCOW2" )
 

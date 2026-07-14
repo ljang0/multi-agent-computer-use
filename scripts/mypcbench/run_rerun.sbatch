@@ -81,6 +81,7 @@ COMMON=( "$TASKS_FILE"
   --cua-provider qwen
   --max-parallelism "$MAX_PAR"
   --max-task-timeout "$MAX_TASK_TIMEOUT"
+  --max-subtask-timeout "$MAX_TASK_TIMEOUT"
   --mypcbench-agent-type qwen_cuabash
   --mypcbench-qcow2 "$QCOW2" )
 

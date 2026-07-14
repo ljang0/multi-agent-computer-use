@@ -4,7 +4,7 @@
 This is the MyPCBench analogue of ``scripts/run_cua.py``. The MACU orchestrator
 launches one of these per subtask. Instead of OSWorld's ``DesktopEnv`` +
 pyautogui-only agents, it drives **MyPCBench's own** ``MyPCBenchEnv`` (QEMU
-backend) and **MyPCBench's bash+cua agent** (e.g. ``qwen_bash``) with MyPCBench's
+backend) and **MyPCBench's bash+cua agent** (e.g. ``qwen_cuabash``) with MyPCBench's
 prompts — so the action space and prompts are exactly MyPCBench's.
 
 It honors the result-readback contract the MACU runtime expects:

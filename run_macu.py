@@ -166,8 +166,8 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument(
         "--mypcbench-qcow2",
         type=str,
-        default=None,
-        help="Base MyPCBench qcow2 image (defaults to MYPCBENCH_QCOW2 / the release image).",
+        default=os.environ.get("MYPCBENCH_QCOW2"),
+        help="Base MyPCBench qcow2 image. Defaults to $MYPCBENCH_QCOW2.",
     )
     parser.add_argument(
         "--mypcbench-harness",

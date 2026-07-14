@@ -15,7 +15,8 @@
 # Submit one per config, e.g.:
 #   RUN_DIR=runs/mypcbench_184_macu_qwen sbatch scripts/mypcbench/score_odysseys.sbatch
 #
-# Writes <RUN_DIR>/mypcbench_odysseys_eval.json (resumable: skips already-scored).
+# Writes <RUN_DIR>/$OUT_NAME (default mypcbench_odysseys_eval_untruncated.json;
+# resumable: skips already-scored tasks).
 
 set -uo pipefail
 REPO="${MACU_REPO:-${SLURM_SUBMIT_DIR:-$PWD}}"
@@ -76,4 +77,9 @@ if bad:
     sys.exit(1)
 print("[verify] clean")
 PY
+# This script is `set -uo pipefail`, not `set -e`, and the trailing echo would
+# otherwise mask a failed verify -- the job would report COMPLETED on a fully
+# contaminated eval file, which is the exact failure this guard exists to catch.
+verify_rc=$?
+[ "$verify_rc" -eq 0 ] || exit "$verify_rc"
 echo "scoring done -> $RUN_DIR/$OUT_NAME"
