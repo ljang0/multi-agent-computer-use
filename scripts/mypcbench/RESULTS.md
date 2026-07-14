@@ -11,61 +11,59 @@ per rubric). The judge file is byte-for-byte identical to `upstream/master` — 
 > with the same canonical judge at lower concurrency. See "Judge quota contamination" for what
 > went wrong and how to avoid it.
 
-## Headline numbers
+## Headline numbers — untruncated judge
 
-### Single-agent (`--no-manager`), **100 steps** — the fair baseline
+**Headline = `--max-steps 0` (untruncated).** It is the only window that judges every cell's
+*complete* trajectory and discards no data. The judge's default 100-step window is not a neutral
+alternative: it truncates MACU's merged trajectory (60 steps × N subagents, mean 113–130) while
+leaving the single agent nearly whole, and it even clips the final row off the 100-step single
+agent runs, which reach `step_num` 101 (issue 10). Both single-agent and multi-agent cells below
+are scored the same way.
 
-| CUA | rubric score | perfect-task rate | hits the 100-step cap |
-|---|---|---|---|
-| Qwen3.5-35B-A3B | 0.344 | 6.5% | 47% of tasks |
-| Qwen3.6-27B | 0.477 | 16.8% | 18% of tasks |
+Single-agent = `--no-manager`, **100 steps** (MyPCBench's canonical budget, and what its
+published baselines use). MACU = 60 steps **per subagent**.
 
-100 steps is MyPCBench's canonical budget and what its published baselines use. Scored with
-`--max-steps 0` (unlimited): the merged `final_traj` reaches `step_num` **101** on 82/184
-(Qwen3.5) and 26/184 (Qwen3.6) tasks, so the judge's default 100-step window would drop the
-**final row** — the closing action and `DONE` response, which is what most rubrics grade.
-
-### Single-agent at 60 steps (superseded — kept for the step-response result)
-
-| CUA | rubric score | perfect |
-|---|---|---|
-| Qwen3.5 | 0.360 | 9.8% |
-| Qwen3.5 *(repeat, same config)* | 0.313 | 7.1% |
-| Qwen3.6 | 0.419 | 14.7% |
-
-These were *intended* to be 100-step runs; `run_macu.py` silently discarded the `--max_steps 100`
-we passed (see issue 2). The accident is informative — see "More steps do not fix a stuck agent".
-
-### Multi-agent (MACU), 60 agent steps **per subagent**
-
-| CUA | manager | canonical | perfect | untruncated | perfect |
-|---|---|---|---|---|---|
-| Qwen3.5 | Opus-4.6 | 0.421 | 14.1% | 0.576 | 24.5% |
-| Qwen3.5 | Qwen (self) | 0.516 | 17.9% | 0.635 | 20.6% |
-| Qwen3.6 | Opus-4.6 | 0.486 | 23.4% | 0.629 | 28.3% |
-| Qwen3.6 | Qwen (self) | 0.482 | 15.2% | 0.605 | 21.7% |
-
-## Does MACU beat a fair single agent? For Qwen3.5 yes; for Qwen3.6 it depends on the judge.
-
-Paired bootstrap (10k, seed 0) against the **100-step** single-agent baseline. The two columns
-bracket the answer, because neither is confound-free (issue 4): *canonical* truncates MACU's
-merged trajectory at 100 steps while the single agent is judged whole (biased **against** MACU);
-*untruncated* gives MACU 2–5× more judged trajectory than the single agent (biased **for** MACU).
-
-| CUA | manager | MACU canonical − single | MACU untruncated − single | verdict |
+| config | CUA | manager | rubric | perfect |
 |---|---|---|---|---|
-| Qwen3.5 | Opus | **+0.077** [+0.021, +0.133] SIG | **+0.232** [+0.169, +0.294] SIG | **robust win** |
-| Qwen3.5 | Qwen | **+0.172** [+0.116, +0.228] SIG | **+0.291** [+0.234, +0.348] SIG | **robust win** |
-| Qwen3.6 | Opus | +0.009 [−0.045, +0.062] **ns** | +0.152 [+0.093, +0.208] SIG | **not robust** |
-| Qwen3.6 | Qwen | +0.005 [−0.046, +0.055] **ns** | +0.128 [+0.073, +0.184] SIG | **not robust** |
+| single (100 steps) | Qwen3.5-35B-A3B | — | 0.344 | 6.5% |
+| single (100 steps) | Qwen3.6-27B | — | 0.477 | 16.8% |
+| MACU | Qwen3.5 | Opus-4.6 | 0.576 | 24.5% |
+| MACU | Qwen3.5 | Qwen (self-hosted) | **0.635** | 20.7% |
+| MACU | Qwen3.6 | Opus-4.6 | 0.629 | **28.3%** |
+| MACU | Qwen3.6 | Qwen (self-hosted) | 0.605 | 21.7% |
 
-For **Qwen3.5** the bracket sits entirely above zero: MACU wins no matter which window you judge
-on. For **Qwen3.6** the bracket straddles zero — under canonical judging a fair 100-step single
-agent (0.477) matches MACU (0.486 / 0.482) outright. **The stronger the CUA, the less the
-manager buys.** With only two CUAs this is a trend, not a law, but it is the single most
-decision-relevant number here: MACU's value is concentrated where the base agent is weak.
+Public MyPCBench reference (single-agent, 100 steps, binary rubrics):
+`qwen3.5-35b-a3b-cua_bash` = 0.425 / 7.6%. Our 100-step Qwen3.5 single agent scores 0.344.
+
+### Architecture effect — MACU beats a fair single agent in all four cells
+
+Paired bootstrap (10k, seed 0) against the 100-step single-agent baseline. Noise floor ±0.047.
+
+| CUA | manager | Δ rubric | 95% CI | |
+|---|---|---|---|---|
+| Qwen3.5 | Qwen | **+0.291** | [+0.234, +0.348] | SIG |
+| Qwen3.5 | Opus | **+0.232** | [+0.169, +0.294] | SIG |
+| Qwen3.6 | Opus | **+0.152** | [+0.093, +0.208] | SIG |
+| Qwen3.6 | Qwen | **+0.128** | [+0.073, +0.184] | SIG |
+
+All four are 3–6× the noise floor. **The win is ~2× larger on the weaker CUA** (+0.23/+0.29 on
+Qwen3.5 vs +0.13/+0.15 on Qwen3.6): MACU's value is concentrated where the base agent is weak.
+
+> **Two caveats that both cut in MACU's favor — do not quote the table without them.**
+>
+> 1. **Untruncated gives MACU 2–5× more judged trajectory** than the single agent (issue 4). Some
+>    of the +0.13…+0.29 is simply more work being seen by the judge, not better work.
+> 2. **The Qwen3.6 result is window-sensitive.** Under the judge's default 100-step window the
+>    Qwen3.6 advantage *vanishes*: +0.009 [−0.045, +0.062] (ns) with the Opus manager and
+>    +0.005 [−0.046, +0.055] (ns) with the Qwen manager — a fair single Qwen3.6 agent (0.477)
+>    matches MACU (0.486 / 0.482) outright. The Qwen3.5 win survives both windows
+>    (+0.077 canonical, +0.232 untruncated; both SIG) and is the only *robust* architecture result.
 
 ### More steps do not fix a stuck agent
+
+The 60-step single-agent runs (Qwen3.5 0.360 / 0.313 across two identical runs, Qwen3.6 0.419)
+were *intended* to be 100-step runs — `run_macu.py` silently discarded the `--max_steps 100` we
+passed (issue 2). The accident turned into the most useful control in the project:
 
 | CUA | 60 → 100 steps | |
 |---|---|---|
@@ -73,26 +71,11 @@ decision-relevant number here: MACU's value is concentrated where the base agent
 | Qwen3.6 | +0.059 [+0.014, +0.103] | SIG (barely — noise floor is 0.047) |
 
 Qwen3.5 hits the 100-step cap on **47%** of tasks and still gains nothing from the extra 40
-steps: it is not step-starved, it is **stuck** — the extra budget is spent flailing. This is why
-the step-budget confound turned out not to explain MACU's advantage, and it is consistent with
-the failure taxonomy below (the dominant single-agent modes are *wrong/incomplete data* and
-*never reached the app*, not productive work cut short). Qwen3.6, which hits the cap on only 18%
-of tasks, does convert extra steps into score — but only just past the noise floor.
-
-Public MyPCBench reference (single-agent, 100 steps, binary rubrics):
-`qwen3.5-35b-a3b-cua_bash` = 0.425 / 7.6%. Our 100-step Qwen3.5 single agent scores 0.344.
-
-### Multi-agent (MACU), 60 agent steps **per subagent**
-
-| CUA | manager | canonical | perfect | untruncated | perfect |
-|---|---|---|---|---|---|
-| Qwen3.5 | Opus-4.6 | 0.421 | 14.1% | 0.576 | 24.5% |
-| Qwen3.5 | Qwen (self) | 0.516 | 17.9% | 0.635 | 20.6% |
-| Qwen3.6 | Opus-4.6 | 0.486 | 23.4% | 0.629 | 28.3% |
-| Qwen3.6 | Qwen (self) | 0.482 | 15.2% | 0.605 | 21.7% |
-
-Public MyPCBench reference (single-agent, 100 steps, binary rubrics):
-`qwen3.5-35b-a3b-cua_bash` = 0.425 / 7.6%.
+steps: it is not step-starved, it is **stuck** — the extra budget is spent flailing. So the
+step-budget confound does **not** explain MACU's advantage, and this is consistent with the
+failure taxonomy below (the dominant single-agent modes are *wrong/incomplete data* and *never
+reached the app*, not productive work cut short). Qwen3.6, which hits the cap on only 18% of
+tasks, does convert extra steps into score — but only just past the noise floor.
 
 ## Significance — the manager buys nothing; the architecture buys something, unevenly
 
@@ -106,7 +89,7 @@ Two of the single-agent runs turned out to be the *same configuration* run twice
 | manager: Opus − Qwen, Qwen3.5 CUA (untruncated) | −0.059 | [−0.114, −0.003] |
 | manager: Opus − Qwen, Qwen3.6 CUA (canonical) | +0.004 | [−0.042, +0.052] |
 | manager: Opus − Qwen, Qwen3.6 CUA (untruncated) | +0.024 | [−0.024, +0.070] |
-| architecture: MACU − single **(100-step, fair)** | see the bracket table above | Qwen3.5 SIG; Qwen3.6 window-dependent |
+| architecture: MACU − single **(100-step, fair; untruncated)** | +0.128 … +0.291 | all 4 cells SIG (but Qwen3.6 is ns under the canonical window) |
 
 **The manager effect changes sign between CUAs** (−0.059 on Qwen3.5, +0.024 on Qwen3.6) and is
 the size of a rerun. There is no consistent manager benefit anywhere; on Qwen3.5 there is a
