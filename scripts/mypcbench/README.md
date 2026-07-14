@@ -191,6 +191,7 @@ MyPCBench subtasks — they run to completion then aggregate.
 
 | File | Role |
 | --- | --- |
+| `HANDOFF.md` | State of the work, how to resume a partial run or re-score a subset, traps |
 | `build_tasks.py` | Build `mypcbench_184.json` (+ `_odysseys.json`) from the canonical set + rubrics |
 | `../run_cua_mypcbench.py` | Per-subtask runner: MyPCBench QEMU env + bash+cua agent |
 | `serve_qwen.sbatch` | vLLM server for the Qwen subagent on the GPU partition |
