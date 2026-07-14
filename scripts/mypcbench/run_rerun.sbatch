@@ -50,6 +50,9 @@ QCOW2="${MYPCBENCH_QCOW2:?set MYPCBENCH_QCOW2 to the base qcow2 image}"
 
 if [ "$MANAGER_PROVIDER" = "openai" ]; then
   export MACU_MANAGER_BASE_URL="${MACU_MANAGER_BASE_URL:-$OPENAI_BASE_URL}"
+  # A self-hosted manager on a contended vLLM can exceed the OpenAI client's 600s
+  # default on a long aggregate/replan call, which fails the whole task.
+  export MACU_MANAGER_TIMEOUT="${MACU_MANAGER_TIMEOUT:-1800}"
 fi
 
 # Credentials + VM firmware env, all via configurable paths (no hardcoding):

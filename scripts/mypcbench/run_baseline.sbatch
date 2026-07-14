@@ -28,8 +28,9 @@
 #   OPENAI_BASE_URL=http://<vllm-node>:8000/v1 \
 #   sbatch scripts/mypcbench/run_baseline.sbatch
 #
-# After all array elements finish, score with:
-#   python scripts/mypcbench/run_eval.py --run-dir $RESULT_DIR
+# After all array elements finish, score with the CANONICAL judge:
+#   RUN_DIR=$RESULT_DIR sbatch scripts/mypcbench/score_odysseys.sbatch
+# (run_eval.py is a per-step secondary judge — do not use it for reported numbers.)
 
 set -uo pipefail
 
@@ -66,6 +67,9 @@ QCOW2="${MYPCBENCH_QCOW2:?set MYPCBENCH_QCOW2 to the base qcow2 image}"
 # subagent endpoint so an all-Qwen run (manager+subagents on one server) just works.
 if [ "$MANAGER_PROVIDER" = "openai" ]; then
   export MACU_MANAGER_BASE_URL="${MACU_MANAGER_BASE_URL:-$OPENAI_BASE_URL}"
+  # A self-hosted manager on a contended vLLM can exceed the OpenAI client's 600s
+  # default on a long aggregate/replan call, which fails the whole task.
+  export MACU_MANAGER_TIMEOUT="${MACU_MANAGER_TIMEOUT:-1800}"
 fi
 
 # Credentials (Anthropic for the manager; OpenAI key is a dummy for local vLLM).

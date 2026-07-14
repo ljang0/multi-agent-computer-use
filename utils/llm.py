@@ -243,15 +243,18 @@ def call_openai(
     # Set MACU_MANAGER_BASE_URL (e.g. https://api.openai.com/v1) to route
     # call_openai to OpenAI even when OPENAI_BASE_URL is taken by vllm.
     mgr_base_url = os.environ.get("MACU_MANAGER_BASE_URL")
-    # A self-hosted manager (e.g. Qwen on a contended vLLM) can take far longer
-    # than the OpenAI client's 600s default for a long aggregation/replan call,
-    # raising APITimeoutError and failing the whole task. Allow a larger,
-    # env-tunable timeout (default 30 min).
-    mgr_timeout = float(os.environ.get("MACU_MANAGER_TIMEOUT", "1800"))
+    # A self-hosted manager (e.g. Qwen on a contended vLLM) can exceed the OpenAI
+    # client's 600s default on a long aggregation/replan call, raising
+    # APITimeoutError and failing the whole task. $MACU_MANAGER_TIMEOUT (seconds)
+    # raises it. Unset = the client's own default, so hosted-API behavior is
+    # unchanged; the MyPCBench sbatch wrappers set it for self-hosted managers.
+    mgr_timeout = os.environ.get("MACU_MANAGER_TIMEOUT")
+    kwargs = {"api_key": api_key or os.environ.get("OPENAI_API_KEY")}
     if mgr_base_url:
-        client = OpenAI(api_key=api_key or os.environ.get("OPENAI_API_KEY"), base_url=mgr_base_url, timeout=mgr_timeout)
-    else:
-        client = OpenAI(api_key=api_key or os.environ.get("OPENAI_API_KEY"), timeout=mgr_timeout)
+        kwargs["base_url"] = mgr_base_url
+    if mgr_timeout:
+        kwargs["timeout"] = float(mgr_timeout)
+    client = OpenAI(**kwargs)
 
     if user_segments is not None:
         user_content = _segments_to_provider_content(user_segments, provider="openai")
