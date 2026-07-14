@@ -354,23 +354,22 @@ def call_anthropic(
         else:
             user_content = user_prompt
 
-    # Prompt caching: the manager's system prompt (role instructions + static
-    # MyPCBench persona/app context) is identical across every decompose /
-    # replan / aggregate call, so mark it as an ephemeral cache breakpoint.
-    # Anthropic prefix-matches cached blocks across processes within the 5-min
-    # TTL, so parallel workers sharing the same system prompt all hit the cache.
-    system_blocks = [
-        {
-            "type": "text",
-            "text": system_prompt,
-            "cache_control": {"type": "ephemeral"},
-        }
-    ]
+    # Prompt caching: a manager's system prompt (role instructions + whatever static
+    # environment context it carries) is identical across every decompose / replan /
+    # aggregate call, so mark it as an ephemeral cache breakpoint. Anthropic
+    # prefix-matches cached blocks across processes within the TTL, so parallel
+    # workers sharing a system prompt all hit the cache. Sent as a plain string when
+    # empty: a text block with empty text is rejected by the API.
+    system_arg = (
+        [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}]
+        if system_prompt
+        else system_prompt
+    )
 
     inference_started_at = time.time()
     response = client.messages.create(
         model=model,
-        system=system_blocks,
+        system=system_arg,
         messages=[
             {"role": "user", "content": user_content},
         ],
