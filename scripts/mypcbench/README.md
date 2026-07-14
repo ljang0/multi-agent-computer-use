@@ -19,13 +19,22 @@ No Docker is needed (we use the QEMU backend); requires `/dev/kvm`, `qemu-img`,
 
 ## 1. Build the task file (canonical 184-task set)
 
+Both inputs are read-only, and both live in your MyPCBench checkouts — pass them as
+flags or export `$MYPCBENCH_FULL_TASKS` / `$MYPCBENCH_SCORES`:
+
 ```bash
-python scripts/mypcbench/build_tasks.py
+python scripts/mypcbench/build_tasks.py \
+  --full-tasks <MyPCBench>/tasks/final/mypcbench_184_full.json \
+  --scores     <MyPCBench-results>/<baseline-agent>/scores.json
 #  -> data/mypcbench/mypcbench_184.json           (runner input)
 #  -> data/mypcbench/mypcbench_184_odysseys.json  (canonical-judge task-source)
+# Wrote 184 tasks (1191 rubric criteria)
 ```
 
-Both files live under `data/` (gitignored) — regenerate them with this script.
+`--full-tasks` supplies each task's instruction and rubric grading spec; `--scores` is
+any published MyPCBench baseline, used only to pin the exact 184 ids and their
+`category_v2`. Both output files live under `data/` (gitignored) — regenerate rather
+than commit them.
 
 ## 2. Serve the Qwen subagent (GPU)
 
@@ -43,26 +52,33 @@ screenshots). The MyPCBench `cua_bash` baseline used `qwen3.5-35b-a3b`.
 set -a && source .env && set +a   # your .env: GEMINI_API_KEY, ANTHROPIC_API_KEY
 export OPENAI_BASE_URL=http://<gpu-node>:8000/v1
 
-# The CUA subprocess has its own wall clock that must scale with --max_steps
-# (~23s per Qwen3.5 GUI step); its 1800s default silently truncates any run
-# budgeted past ~75 steps. The sbatch wrappers derive this for you.
-export MYPCBENCH_TASK_TIME_LIMIT=4800
+# The CUA subprocess has its own wall clock, and it must scale with --max_steps
+# (~23s per Qwen3.5 GUI step) or it truncates the run before the step budget is
+# spent -- its 1800s default silently caps anything past ~75 steps. Rule of thumb:
+# ~42s/step + 10min of boot/slack. The sbatch wrappers derive it for you.
 
 # (a) Single-agent baseline (no manager). 100 steps = MyPCBench's canonical budget.
+MYPCBENCH_TASK_TIME_LIMIT=4800 \
 python run_macu.py data/mypcbench/mypcbench_184.json \
   --result-dir runs/mypcbench_184_single_qwen \
   --no-manager --cua-provider qwen --max-parallelism 3 \
   --max-task-timeout 6600 \
   -- --model Qwen/Qwen3.5-35B-A3B --max_steps 100
 
-# (b) Full MACU multi-agent (100 steps *per subagent*)
+# (b) Full MACU multi-agent. --max_steps is PER SUBAGENT, and MACU runs N of them,
+# so 60 (not 100) keeps its total step budget from ballooning to 100*N against the
+# single agent's 100. This is what the reported results in RESULTS.md were run with.
+MYPCBENCH_TASK_TIME_LIMIT=3120 \
 python run_macu.py data/mypcbench/mypcbench_184.json \
   --result-dir runs/mypcbench_184_macu_qwen \
   --manager-provider anthropic --manager-model claude-opus-4-6 \
   --cua-provider qwen --max-parallelism 3 \
-  --max-task-timeout 6600 \
-  -- --model Qwen/Qwen3.5-35B-A3B --max_steps 100
+  --max-task-timeout 4920 \
+  -- --model Qwen/Qwen3.5-35B-A3B --max_steps 60
 ```
+
+The `run_baseline.sbatch` wrapper applies these two defaults for you
+(`MODE=single` → 100, `MODE=multi` → 60/subagent) and derives the wall clocks.
 
 Score both with the canonical judge in **step 4** (do not use `run_eval.py` for
 reported numbers). On SLURM, run a fleet of shared-result-dir workers instead of

@@ -21,7 +21,13 @@ agent runs, which reach `step_num` 101 (issue 10). Both single-agent and multi-a
 are scored the same way.
 
 Single-agent = `--no-manager`, **100 steps** (MyPCBench's canonical budget, and what its
-published baselines use). MACU = 60 steps **per subagent**.
+published baselines use). MACU = **60 steps per subagent**, with 3.7–5.9 subagents per task.
+
+These budgets are deliberately asymmetric, and it matters: `--max_steps` is a *per-agent*
+number, so giving MACU's subagents 100 each would hand it 100 × N total steps against the single
+agent's 100. Even at 60 it still commands ~2–4× the total step budget (confound 3) — the
+`run_baseline.sbatch` defaults encode exactly this (`MODE=single` → 100, `MODE=multi` → 60), so
+running the wrapper with its defaults reproduces the table below.
 
 | config | CUA | manager | rubric | perfect |
 |---|---|---|---|---|

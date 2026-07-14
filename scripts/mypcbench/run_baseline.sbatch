@@ -43,8 +43,20 @@ MODE="${MODE:-single}"
 TASKS_FILE="${TASKS_FILE:-data/mypcbench/mypcbench_184.json}"
 RESULT_DIR="${RESULT_DIR:-runs/mypcbench_184_${MODE}_qwen}"
 MODEL="${MODEL:-Qwen/Qwen3.5-35B-A3B}"
-# 100 = MyPCBench's canonical per-task step budget (what its published baselines use).
-MAX_STEPS="${MAX_STEPS:-100}"
+# Step budget. These are PER AGENT, so the two modes are not the same knob:
+#   single: 100 = MyPCBench's canonical per-task budget, and what its published
+#           baselines use. This is the number a single agent is entitled to.
+#   multi:  60 PER SUBAGENT. MACU already commands N subagents, so a per-subagent
+#           budget of 100 would hand it 100*N total steps against the single
+#           agent's 100 and inflate the architecture effect. 60 is what the
+#           reported MACU results in RESULTS.md were run with; keep it to
+#           reproduce them.
+# Override MAX_STEPS explicitly to sweep this.
+if [ "$MODE" = "single" ]; then
+  MAX_STEPS="${MAX_STEPS:-100}"
+else
+  MAX_STEPS="${MAX_STEPS:-60}"
+fi
 MAX_PAR="${MAX_PAR:-2}"           # concurrent subagent VMs per worker (core-bound)
 # The CUA subprocess's wall clock must scale with MAX_STEPS or it truncates the run
 # before the step budget is spent: a Qwen3.5 GUI step costs ~23s, so 100 steps needs

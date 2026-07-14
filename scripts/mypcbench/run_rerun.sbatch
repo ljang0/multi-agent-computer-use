@@ -34,7 +34,14 @@ MODE="${MODE:-multi}"
 TASKS_FILE="${TASKS_FILE:-data/mypcbench/mypcbench_184.json}"
 RESULT_DIR="${RESULT_DIR:?set RESULT_DIR}"
 MODEL="${MODEL:-Qwen/Qwen3.5-35B-A3B}"
-MAX_STEPS="${MAX_STEPS:-100}"                 # MyPCBench's canonical step budget
+# PER-AGENT step budget, so the modes differ: single gets MyPCBench's canonical 100;
+# multi gets 60 PER SUBAGENT (MACU already has N of them -- 100 each would hand it
+# 100*N total against the single agent's 100). 60 is what RESULTS.md's MACU cells ran.
+if [ "$MODE" = "single" ]; then
+  MAX_STEPS="${MAX_STEPS:-100}"
+else
+  MAX_STEPS="${MAX_STEPS:-60}"
+fi
 MAX_PAR="${MAX_PAR:-4}"                       # RAISED: 4 concurrent subagent VMs
 MAX_TASK_TIMEOUT="${MAX_TASK_TIMEOUT:-10800}" # RAISED: 3h per-task wall-clock cap
 # The CUA subprocess's own wall clock must scale with MAX_STEPS (~23s/GUI step for
