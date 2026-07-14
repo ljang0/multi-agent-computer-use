@@ -42,10 +42,15 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-65536}"
 CONDA_SETUP="${CONDA_SETUP:-$HOME/miniconda3/etc/profile.d/conda.sh}"
 [ -f "$CONDA_SETUP" ] && source "$CONDA_SETUP" && conda activate "${CONDA_ENV:-base}" 2>/dev/null || true
 
-# HF weights cache (defaults to the standard location; point at a shared cache
-# with the Qwen weights via $HF_HOME to avoid re-downloading).
+# HF weights cache. Point $HF_HOME at a shared cache that already holds the Qwen
+# weights to avoid a ~70GB download (and note a home dir often cannot hold them).
 export HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}"
-export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+# Online by default: offline mode fails with an opaque LocalEntryNotFoundError if the
+# cache has no snapshots/ dir for the model -- which is the case for a blob-only (xet)
+# cache even when every weight file is present. Set HF_HUB_OFFLINE=1 once the cache is
+# warm. If you hit LocalEntryNotFoundError, materialize the snapshot once, online:
+#   HF_HOME=$HF_HOME python -c "from huggingface_hub import snapshot_download; snapshot_download('$MODEL')"
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-0}"
 
 NODE_HOST="$(hostname -s)"
 echo "=================================================================="
